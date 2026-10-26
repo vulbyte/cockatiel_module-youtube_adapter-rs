@@ -24,6 +24,7 @@
     "--release"
   ],
   "capabilities": "input",
+  "color": "#FF0000",
   "command_flags": [
     "run",
     "--release"
