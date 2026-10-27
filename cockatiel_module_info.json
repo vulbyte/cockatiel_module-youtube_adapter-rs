@@ -88,5 +88,12 @@
     "tag": "v0.1.0"
   },
   "root_file": "./src/main.rs",
-  "version": "0.1.0"
+  "version": "0.1.0",
+  "permissions": [
+    "platform:youtube",
+    "adapter:send",
+    "adapter:channel-stats",
+    "adapter:stream-control"
+  ],
+  "setup_url": "https://console.cloud.google.com/apis/credentials"
 }

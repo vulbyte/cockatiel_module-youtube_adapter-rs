@@ -51,7 +51,7 @@ async fn register_commands(
         (id.auth.clone(), id.module.clone(), id.instance.clone())
     };
     let commands = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: auth.clone(),
         module_name: module.clone(),
         module_instance_uuid7: instance.clone(),
@@ -1668,7 +1668,7 @@ async fn prompt_for_input(
         prompt_type: prompt_type as i32,
     };
     let container = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: auth_token.to_string(),
         module_name: module_name.to_string(),
         module_instance_uuid7: instance_uuid.to_string(),
@@ -2206,7 +2206,7 @@ async fn send_stream_start_log(
         (id.auth.clone(), id.module.clone(), id.instance.clone())
     };
     let container = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: auth,
         module_name: module,
         module_instance_uuid7: instance,
@@ -2420,7 +2420,7 @@ async fn push_channel_stats(
         (id.auth.clone(), id.module.clone(), id.instance.clone())
     };
     let container = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: auth,
         module_name: module,
         module_instance_uuid7: instance,
@@ -2456,7 +2456,7 @@ async fn send_status_notice(
         (id.auth.clone(), id.module.clone(), id.instance.clone())
     };
     let container = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: auth,
         module_name: module,
         module_instance_uuid7: instance,
@@ -2952,7 +2952,7 @@ async fn poll_keyed_chat(
                                     (id.auth.clone(), id.module.clone(), id.instance.clone())
                                 };
                                 let container = ContainerForEngine {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: auth,
                                     module_name: module,
                                     module_instance_uuid7: instance,
@@ -3160,7 +3160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // so a quiet period never severs us.
                         if let Some(ModulePayload::AuthVerify(_)) = container.payload {
                             let reply = ContainerForEngine {
-                                version: 2,
+                                version: 3,
                                 auth_token: auth.clone(),
                                 module_name: module.clone(),
                                 module_instance_uuid7: instance.clone(),
@@ -3199,7 +3199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // echo below) so the engine doesn't resend.
                             if !pre.message_uuid7.is_empty() {
                                 let receipt = ContainerForEngine {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: auth.clone(),
                                     module_name: module.clone(),
                                     module_instance_uuid7: instance.clone(),
@@ -3230,7 +3230,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 tuning_task.default_timeout_secs,
                             ) {
                                 let query = ContainerForEngine {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: auth.clone(),
                                     module_name: module.clone(),
                                     module_instance_uuid7: instance.clone(),
@@ -3254,7 +3254,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // NEW message ingest.
                             if !pre.message_uuid7.is_empty() {
                                 let result = ContainerForEngine {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: auth,
                                     module_name: module,
                                     module_instance_uuid7: instance,
@@ -3379,7 +3379,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 // Ask the engine for the current schedule.
                 let query = ContainerForEngine {
-                    version: 2,
+                    version: 3,
                     auth_token: auth.clone(),
                     module_name: module.clone(),
                     module_instance_uuid7: instance.clone(),
@@ -3422,7 +3422,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "message": message,
                 });
                 let report = ContainerForEngine {
-                    version: 2,
+                    version: 3,
                     auth_token: auth,
                     module_name: module,
                     module_instance_uuid7: instance,
@@ -3807,7 +3807,7 @@ let channel_id: String = loop {
 // Surface the setup summary to the operator (the accumulated log).
 if !setup_log.trim().is_empty() {
     let log = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: auth_token.clone(),
         module_name: module_name.clone(),
         module_instance_uuid7: instance_uuid.clone(),
