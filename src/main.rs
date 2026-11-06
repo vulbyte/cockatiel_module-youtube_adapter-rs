@@ -7,7 +7,6 @@ use prost::Message as ProstMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -21,9 +20,7 @@ use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 type WsWriteHalf = futures_util::stream::SplitSink<
-    tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     WsMessage,
 >;
 
@@ -736,6 +733,28 @@ fn ensure_env_file_at(path: &std::path::Path) {
     }
 }
 
+/// Split a `.env` value into keys. `load_env_file` joins array values with
+/// newlines; accepting commas too makes hand-edited `.env` files forgiving.
+fn split_api_keys(raw: &str) -> Vec<String> {
+    raw.split(['\n', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Merge key sources without duplicates, preserving the order they were seen.
+fn merge_api_keys(keys: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in keys {
+        let key = key.trim().to_string();
+        if !key.is_empty() && !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
+}
+
 fn load_adapter_config() -> Option<YoutubeAdapterConfig> {
     // Secrets live in `.env` (loaded into env at startup); channel/settings
     // come from config.json. Ensure the tuning knobs exist on disk.
@@ -773,7 +792,8 @@ fn load_adapter_config() -> Option<YoutubeAdapterConfig> {
         ..Default::default()
     };
     if cfg.channel_id.is_none() {
-        cfg.channel_id = Some(std::env::var("YOUTUBE_CHANNEL_ID").unwrap_or_default()).filter(|s| !s.is_empty());
+        cfg.channel_id =
+            Some(std::env::var("YOUTUBE_CHANNEL_ID").unwrap_or_default()).filter(|s| !s.is_empty());
     }
     if cfg.api_keys.is_none() {
         if let Ok(keys) = std::env::var("YOUTUBE_API_KEY") {
@@ -790,7 +810,10 @@ fn load_adapter_config() -> Option<YoutubeAdapterConfig> {
     // OAuth secrets from `.env` (key-named env vars, no adapter prefix).
     for (field, env) in [
         (&mut cfg.google_oauth_client_id, "google_oauth_client_id"),
-        (&mut cfg.google_oauth_client_secret, "google_oauth_client_secret"),
+        (
+            &mut cfg.google_oauth_client_secret,
+            "google_oauth_client_secret",
+        ),
         (&mut cfg.refresh_token, "refresh_token"),
     ] {
         let v = std::env::var(env).unwrap_or_default();
@@ -812,17 +835,26 @@ fn save_adapter_config(
     // Preserve existing OAuth values unless a new one is supplied.
     let existing = load_adapter_config();
     let oauth_client_id = if oauth_client_id.is_empty() {
-        existing.as_ref().and_then(|c| c.google_oauth_client_id.clone()).unwrap_or_default()
+        existing
+            .as_ref()
+            .and_then(|c| c.google_oauth_client_id.clone())
+            .unwrap_or_default()
     } else {
         oauth_client_id.to_string()
     };
     let oauth_client_secret = if oauth_client_secret.is_empty() {
-        existing.as_ref().and_then(|c| c.google_oauth_client_secret.clone()).unwrap_or_default()
+        existing
+            .as_ref()
+            .and_then(|c| c.google_oauth_client_secret.clone())
+            .unwrap_or_default()
     } else {
         oauth_client_secret.to_string()
     };
     let refresh_token = if refresh_token.is_empty() {
-        existing.as_ref().and_then(|c| c.refresh_token.clone()).unwrap_or_default()
+        existing
+            .as_ref()
+            .and_then(|c| c.refresh_token.clone())
+            .unwrap_or_default()
     } else {
         refresh_token.to_string()
     };
@@ -832,7 +864,10 @@ fn save_adapter_config(
         ".env",
         &[
             ("YOUTUBE_CHANNEL_ID", channel_id),
-            ("YOUTUBE_API_KEY", &serde_json::to_string(api_keys).unwrap_or_default()),
+            (
+                "YOUTUBE_API_KEY",
+                &serde_json::to_string(api_keys).unwrap_or_default(),
+            ),
             ("google_oauth_client_id", &oauth_client_id),
             ("google_oauth_client_secret", &oauth_client_secret),
             ("refresh_token", &refresh_token),
@@ -855,8 +890,9 @@ fn save_adapter_config(
         .map(serde_json::Value::Object)
         .unwrap_or_else(|| json!({}));
     spec["channel_id"] = json!(channel_id);
-    spec["api_key"] = json!(api_keys.first().cloned().unwrap_or_default());
-    spec["api_keys"] = json!(api_keys);
+    // API keys are sensitive and belong only in `.env` (as a JSON array, which
+    // the client expands for rotation). Keep old config keys readable on load,
+    // but never write new ones here.
     if !unlisted_ids.is_empty() {
         spec["unlisted_video_ids"] = json!(unlisted_ids);
     }
@@ -878,20 +914,23 @@ enum TieChoice {
     Remove,
     /// Prompt for a replacement target and re-test.
     Edit,
+    /// Stop asking and keep the target as-is for now.
+    Stop,
 }
 
 fn parse_tie_choice(answer: &str) -> Option<TieChoice> {
     match answer.trim().to_ascii_lowercase().as_str() {
-        "t" | "try" | "retry" | "try again" => Some(TieChoice::Retry),
-        "i" | "ignore" => Some(TieChoice::Ignore),
-        "r" | "remove" => Some(TieChoice::Remove),
+        "1" | "t" | "try" | "retry" | "try again" => Some(TieChoice::Retry),
+        "2" | "i" | "ignore" => Some(TieChoice::Ignore),
+        "3" | "r" | "remove" => Some(TieChoice::Remove),
+        "4" => Some(TieChoice::Stop),
         "e" | "edit" => Some(TieChoice::Edit),
         _ => None,
     }
 }
 
 fn tie_choices_help() -> String {
-    "Enter one of: (t)ry again, (i)gnore, (r)emove, (e)dit".to_string()
+    "Choose one:\n  1. Try again\n  2. Keep watching and check later\n  3. Change channel\n  4. Stop asking for now".to_string()
 }
 
 /// Ask the operator how to handle an invalid channel/video target: (t)ry /
@@ -906,6 +945,7 @@ async fn prompt_tie_choice(
     subject: &str,
     prompt_timeout_secs: u32,
 ) -> Option<TieChoice> {
+    let mut notice = String::new();
     loop {
         let answer = prompt_for_input(
             write_ws,
@@ -913,9 +953,9 @@ async fn prompt_tie_choice(
             auth_token,
             module_name,
             instance_uuid,
-            "Invalid YouTube Entry",
-            &format!("{}\n\n{}", subject, tie_choices_help()),
-            "t / i / r / e",
+            "What should Cockatiel do?",
+            &format!("{}\n\n{}{}", subject, notice, tie_choices_help()),
+            "Choice (1-4)",
             PromptKind::String,
             prompt_timeout_secs,
         )
@@ -923,7 +963,11 @@ async fn prompt_tie_choice(
         match answer.as_deref().and_then(parse_tie_choice) {
             Some(c) => return Some(c),
             None if answer.is_some() => {
-                warn!("Unrecognized choice — expected t / i / r / e.");
+                notice = format!(
+                    "\"{}\" is not a choice. Please enter 1, 2, 3 or 4.\n\n",
+                    answer.unwrap_or_default().trim()
+                );
+                warn!("Unrecognized choice — expected 1-4 (or the old t/i/r/e keys).");
             }
             None => return None, // cancelled
         }
@@ -1018,9 +1062,15 @@ impl OAuthManager {
     /// Open the browser and capture the OAuth authorization code back on the
     /// configured loopback redirect port (Google uses a code, not a fragment).
     async fn capture_code(&self, auth_url: &str) -> Result<String, String> {
-        let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", self.oauth_redirect_port))
+        let listener =
+            tokio::net::TcpListener::bind(format!("127.0.0.1:{}", self.oauth_redirect_port))
             .await
-            .map_err(|e| format!("could not bind localhost:{}: {}", self.oauth_redirect_port, e))?;
+                .map_err(|e| {
+                    format!(
+                        "could not bind localhost:{}: {}",
+                        self.oauth_redirect_port, e
+                    )
+                })?;
         let _ = open::that(auth_url);
 
         let (mut socket, _) = listener.accept().await.map_err(|e| e.to_string())?;
@@ -1032,7 +1082,10 @@ impl OAuthManager {
         let error_html = "<html><body style='background:#0e0e10;color:#efeff1;font-family:system-ui,sans-serif;text-align:center;padding-top:120px;'><h1 style='color:#ff4f4f;'>Authorization failed</h1></body></html>";
 
         if request.contains("error=") {
-            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{}", error_html);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{}",
+                error_html
+            );
             let _ = socket.write_all(resp.as_bytes()).await;
             return Err("Google OAuth returned an error".to_string());
         }
@@ -1040,14 +1093,23 @@ impl OAuthManager {
         if let Some(pos) = request.find("?code=") {
             let start = pos + 6;
             let end = request[start..].find(' ').unwrap_or(request[start..].len());
-            let code: String = request[start..start + end].chars().take_while(|c| *c != '&').collect();
+            let code: String = request[start..start + end]
+                .chars()
+                .take_while(|c| *c != '&')
+                .collect();
             if !code.is_empty() {
-                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{}", ok_html);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{}",
+                    ok_html
+                );
                 let _ = socket.write_all(resp.as_bytes()).await;
                 return Ok(code);
             }
         }
-        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{}", error_html);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{}",
+            error_html
+        );
         let _ = socket.write_all(resp.as_bytes()).await;
         Err("No authorization code in the redirect".to_string())
     }
@@ -1085,7 +1147,10 @@ impl OAuthManager {
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("no refresh_token in response: {:?}", resp))?
             .to_string();
-        let access = resp.get("access_token").and_then(|v| v.as_str()).unwrap_or("");
+        let access = resp
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let expires_in = resp
             .get("expires_in")
             .and_then(|v| v.as_i64())
@@ -1116,12 +1181,10 @@ impl OAuthManager {
             }
         }
 
-        let refresh = self
-            .refresh_token
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "no refresh token (configure Google OAuth client id/secret or a refresh token)".to_string())?;
+        let refresh = self.refresh_token.lock().unwrap().clone().ok_or_else(|| {
+            "no refresh token (configure Google OAuth client id/secret or a refresh token)"
+                .to_string()
+        })?;
 
         let resp: serde_json::Value = client
             .post(GOOGLE_TOKEN_URL)
@@ -1182,7 +1245,9 @@ fn urlencode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{:02X}", b)),
         }
     }
@@ -1198,7 +1263,10 @@ fn extract_video_id(input: &str) -> Option<String> {
 
     // Direct 11-character video ID (YouTube video IDs are 11 chars: [a-zA-Z0-9_-])
     // Channel IDs are 24 chars starting with UC, so they will not match this.
-    if s.len() == 11 && s.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+    if s.len() == 11
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    {
         return Some(s.to_string());
     }
 
@@ -1475,7 +1543,10 @@ async fn fetch_streams(
     for vid in unlisted_video_ids {
         match fetch_video_stream(client, vid, keys).await {
             Ok(Some(info)) => {
-                if !all_streams.iter().any(|s: &StreamInfo| s.video_id == info.video_id) {
+                if !all_streams
+                    .iter()
+                    .any(|s: &StreamInfo| s.video_id == info.video_id)
+                {
                     all_streams.push(info);
                 }
             }
@@ -1561,13 +1632,15 @@ async fn fetch_streams(
                         }
                     }
                     Err(e) => {
-                        error!("Failed to fetch {} streams via Search API: {}", event_type, e);
+                        error!(
+                            "Failed to fetch {} streams via Search API: {}",
+                            event_type, e
+                        );
                     }
                 }
                 break;
             }
         }
-
     }
 
     // 3. Enrich every discovered stream with its REAL scheduled start time (and
@@ -1627,14 +1700,15 @@ async fn notify_all_keys_exhausted(
          The quota resets automatically (typically every 24h, or per-request budget). \
          The adapter will keep trying and resume chat automatically once a key is \
          available again.\n\n\
-         Press OK to acknowledge. If this keeps happening, add more API keys (module \
-         row > C > 'API Keys — one per line').",
+         Press Enter to acknowledge. If this keeps happening, add more access keys in \
+         this module's credential form.",
         "Acknowledge",
         PromptKind::Boolean,
         timeout_secs,
     )
     .await;
 }
+#[allow(clippy::too_many_arguments)]
 async fn prompt_for_input(
     write_ws: &tokio::sync::Mutex<WsWriteHalf>,
     prompt_rx: &mut mpsc::UnboundedReceiver<PromptResponse>,
@@ -1643,6 +1717,40 @@ async fn prompt_for_input(
     instance_uuid: &str,
     title: &str,
     details: &str,
+    input_label: &str,
+    kind: PromptKind,
+    timeout: u32,
+) -> Option<String> {
+    prompt_for_input_with_meta(
+        write_ws,
+        prompt_rx,
+        auth_token,
+        module_name,
+        instance_uuid,
+        title,
+        details,
+        "",
+        "",
+        input_label,
+        kind,
+        timeout,
+    )
+    .await
+}
+
+/// Like [`prompt_for_input`] but also carries a help page (`link`) and a short
+/// `instructions` block so the setup copy can stay plain-language.
+#[allow(clippy::too_many_arguments)]
+async fn prompt_for_input_with_meta(
+    write_ws: &tokio::sync::Mutex<WsWriteHalf>,
+    prompt_rx: &mut mpsc::UnboundedReceiver<PromptResponse>,
+    auth_token: &str,
+    module_name: &str,
+    instance_uuid: &str,
+    title: &str,
+    details: &str,
+    instructions: &str,
+    link: &str,
     input_label: &str,
     kind: PromptKind,
     timeout: u32,
@@ -1662,8 +1770,8 @@ async fn prompt_for_input(
         timeout,
         origin: module_name.to_string(),
         origin_uuid7: String::new(),
-        instructions: String::new(),
-        link: String::new(),
+        instructions: instructions.to_string(),
+        link: link.to_string(),
         input_label: input_label.to_string(),
         prompt_type: prompt_type as i32,
     };
@@ -1699,7 +1807,13 @@ async fn prompt_for_input(
         match tokio::time::timeout(Duration::from_secs(10), prompt_rx.recv()).await {
             Ok(Some(resp)) if resp.prompt_id_uuid7 == prompt_id => {
                 return if resp.accepted {
+                    // Boolean prompts carry the answer in `accepted`, not
+                    // `reason`; normalise it so callers can simply test `Some`.
+                    if kind == PromptKind::Boolean && resp.reason.trim().is_empty() {
+                        Some("true".to_string())
+                    } else {
                     Some(resp.reason)
+                    }
                 } else {
                     None
                 };
@@ -1762,6 +1876,7 @@ fn sort_streams_chronologically(streams: &[StreamInfo]) -> Vec<StreamInfo> {
     sorted
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn select_stream(
     streams: &[StreamInfo],
     client: &reqwest::Client,
@@ -1774,6 +1889,7 @@ async fn select_stream(
     module_name: &str,
     instance_uuid: &str,
     prompt_timeout_secs: u32,
+    no_stream_quiet: &mut bool,
 ) -> Option<StreamInfo> {
     // Order the selection prompt chronologically: the soonest scheduled stream
     // first, the furthest-out last. Live streams sort ahead of upcoming (they
@@ -1782,46 +1898,73 @@ async fn select_stream(
     // stream they expect.
     let sorted = sort_streams_chronologically(streams);
     if streams.is_empty() {
+        // Once the operator asks Cockatiel to keep scanning quietly, stop
+        // reopening this prompt every scan interval.
+        if *no_stream_quiet {
+            return None;
+        }
         println!("\n==================================================");
         println!("        No Streams Currently Found                ");
         println!("==================================================");
         if !channel_id.is_empty() {
             println!("  Channel ID: {}", channel_id);
         }
-        println!("  Active Keys: {} API key(s) configured", keys.key_count());
+        println!(
+            "  Active Keys: {} access key(s) configured",
+            keys.key_count()
+        );
         println!("  WHY A STREAM MAY NOT SHOW UP:");
         println!("  * The stream must be FULLY SCHEDULED with a start time in");
         println!("    YouTube Studio (Live > Manage) before it becomes visible.");
         println!("  * Visibility must be Public or Unlisted. DRAFT and PRIVATE");
-        println!("    streams are invisible to the Data API's Search results.");
-        println!("  * Unlisted streams CANNOT be found via YouTube Search —");
-        println!("    monitor them directly by entering a Video ID or URL.");
+        println!("    streams do not appear in YouTube search.");
+        println!("  * An unlisted stream cannot be found by searching, so paste");
+        println!("    its video link below to watch it directly.");
         println!("  * Public scheduled streams may take a moment to appear.");
-        println!("  You can also monitor a stream directly by entering its");
-        println!("  Video ID or URL below.");
         println!("==================================================\n");
-        // Ask the operator (via a Prompt) for an unlisted video id.
         let input = prompt_for_input(
             write_ws,
             prompt_rx,
             auth_token,
             module_name,
             instance_uuid,
-            "No active streams found",
-            "No live or scheduled stream was found for this channel.\n\nWhy? The stream must be fully scheduled (with a start time) AND Public or Unlisted in YouTube Studio. Draft and Private streams are invisible to the Data API's Search results. Unlisted streams won't appear in Search either, so monitor them directly with a Video ID or URL.\n\nEnter the Video ID or URL to monitor it directly, or cancel to keep scanning.",
-            "Video ID or URL",
+            "No live stream found yet",
+            "No live or scheduled stream was found for this channel.\n\n\
+             What would you like to do?\n\
+             1. Try again now\n\
+             2. Keep watching and check later (Cockatiel keeps scanning without asking)\n\
+             3. Stop asking for now\n\n\
+             You can also paste a private or unlisted video link to watch it directly.\n\n\
+             A stream only shows up here once it is scheduled with a start time and set\n\
+             to Public or Unlisted in YouTube Studio.",
+            "Choice (1-3) or video link",
             PromptKind::String,
             prompt_timeout_secs,
         )
         .await;
-        if let Some(input) = input {
-            if let Some(vid) = extract_video_id(&input) {
+        match input.as_deref().map(str::trim) {
+            Some("1") => {
+                info!("Trying the YouTube scan again...");
+            }
+            Some("2") | Some("3") => {
+                *no_stream_quiet = true;
+                info!("No stream found — keeping the scan quiet until a stream appears.");
+            }
+            Some(value) if !value.is_empty() => {
+                if let Some(vid) = extract_video_id(value) {
                 info!("Fetching unlisted stream metadata for Video ID: {}", vid);
                 match fetch_video_stream(client, &vid, keys).await {
                     Ok(Some(stream)) => {
                         if !unlisted_ids.contains(&vid) {
                             unlisted_ids.push(vid);
-                            save_adapter_config(channel_id, keys.get_all_keys(), unlisted_ids, "", "", "");
+                                save_adapter_config(
+                                    channel_id,
+                                    keys.get_all_keys(),
+                                    unlisted_ids,
+                                    "",
+                                    "",
+                                    "",
+                                );
                         }
                         return Some(stream);
                     }
@@ -1833,12 +1976,26 @@ async fn select_stream(
                     }
                 }
             } else {
-                warn!("Invalid YouTube Video ID or URL format: {}", input);
+                    warn!(
+                        "'{}' is not a choice or a YouTube video link. Cockatiel will keep scanning quietly.",
+                        value
+                    );
+                    *no_stream_quiet = true;
+                }
+            }
+            _ => {
+                // Esc means "keep scanning" rather than reopening this prompt
+                // every scan.
+                *no_stream_quiet = true;
+                info!("No stream found — keeping the scan quiet until a stream appears.");
             }
         }
 
         return None;
     }
+
+    // A stream is visible again: re-enable the no-stream prompt for later.
+    *no_stream_quiet = false;
 
     println!("\n==================================================");
     println!("        Available YouTube Streams                 ");
@@ -1864,9 +2021,16 @@ async fn select_stream(
     // Ask the operator (via a Prompt) for a selection.
     let mut details = format!("Select a stream to monitor.\n\n");
     for (i, stream) in sorted.iter().enumerate() {
-        details.push_str(&format!("{}: {} ({})\n", i + 1, stream.title, stream.video_id));
+        details.push_str(&format!(
+            "{}: {} ({})\n",
+            i + 1,
+            stream.title,
+            stream.video_id
+        ));
     }
-    details.push_str("\nEnter a stream number, 'u' for an unlisted video, or leave empty to auto-select.");
+    details.push_str(
+        "\nEnter a stream number, 'u' for an unlisted video, or leave empty to auto-select.",
+    );
     let input_res = prompt_for_input(
         write_ws,
         prompt_rx,
@@ -1891,8 +2055,8 @@ async fn select_stream(
                 module_name,
                 instance_uuid,
                 "Monitor an unlisted video",
-                "Enter an Unlisted Video ID or URL to monitor it.",
-                "Unlisted Video ID or URL",
+                "Paste the link to the private or hidden video you want Cockatiel to watch.",
+                "Video link",
                 PromptKind::String,
                 prompt_timeout_secs,
             )
@@ -1904,7 +2068,14 @@ async fn select_stream(
                         Ok(Some(stream)) => {
                             if !unlisted_ids.contains(&vid) {
                                 unlisted_ids.push(vid);
-                                save_adapter_config(channel_id, keys.get_all_keys(), unlisted_ids, "", "", "");
+                                save_adapter_config(
+                                    channel_id,
+                                    keys.get_all_keys(),
+                                    unlisted_ids,
+                                    "",
+                                    "",
+                                    "",
+                                );
                             }
                             return Some(stream);
                         }
@@ -1934,7 +2105,10 @@ async fn select_stream(
         return Some(live_stream.clone());
     }
     if let Some(upcoming_stream) = sorted.iter().find(|s| s.status == "upcoming") {
-        println!("    > Auto-selected upcoming stream: {}", upcoming_stream.title);
+        println!(
+            "    > Auto-selected upcoming stream: {}",
+            upcoming_stream.title
+        );
         return Some(upcoming_stream.clone());
     }
 
@@ -2424,14 +2598,16 @@ async fn push_channel_stats(
         auth_token: auth,
         module_name: module,
         module_instance_uuid7: instance,
-        payload: Some(EnginePayload::ChannelStats(cockatiel_client::proto::ChannelStats {
+        payload: Some(EnginePayload::ChannelStats(
+            cockatiel_client::proto::ChannelStats {
             platform: platform.to_string(),
             channel: channel.to_string(),
             viewers,
             is_live,
             title: title.to_string(),
             updated_at: now_unix_millis(),
-        })),
+            },
+        )),
     };
     let mut buf = Vec::new();
     if container.encode(&mut buf).is_ok() {
@@ -2460,12 +2636,14 @@ async fn send_status_notice(
         auth_token: auth,
         module_name: module,
         module_instance_uuid7: instance,
-        payload: Some(EnginePayload::StatusNotice(cockatiel_client::proto::StatusNotice {
+        payload: Some(EnginePayload::StatusNotice(
+            cockatiel_client::proto::StatusNotice {
             source: source.to_string(),
             level: level.to_string(),
             text: text.to_string(),
             ttl_secs,
-        })),
+            },
+        )),
     };
     let mut buf = Vec::new();
     if container.encode(&mut buf).is_ok() {
@@ -2534,7 +2712,12 @@ async fn monitor_stream_chat(
                     } else {
                         if let Some(err) = json.get("error") {
                             if attempt == 1 {
-                                warn!("Data API unavailable for video status: {:?}", err.get("message").and_then(|m|m.as_str()).unwrap_or("unknown"));
+                                warn!(
+                                    "Data API unavailable for video status: {:?}",
+                                    err.get("message")
+                                        .and_then(|m| m.as_str())
+                                        .unwrap_or("unknown")
+                                );
                             }
                         }
                         if let Some(items) = json.get("items").and_then(|i| i.as_array()) {
@@ -2544,13 +2727,18 @@ async fn monitor_stream_chat(
                                     .and_then(|s| s.get("uploadStatus"))
                                     .and_then(|u| u.as_str())
                                 {
-                                    if status == "processed" || status == "deleted" || status == "rejected" {
+                                    if status == "processed"
+                                        || status == "deleted"
+                                        || status == "rejected"
+                                    {
                                         info!("Stream has ended.");
                                         return;
                                     }
                                 }
                                 if let Some(details) = item.get("liveStreamingDetails") {
-                                    if let Some(id) = details.get("activeLiveChatId").and_then(|c| c.as_str()) {
+                                    if let Some(id) =
+                                        details.get("activeLiveChatId").and_then(|c| c.as_str())
+                                    {
                                         *live_chat.lock().unwrap() = Some(id.to_string());
                                         // Push the current viewer count to the engine
                                         // so other modules can read it via the
@@ -2566,12 +2754,7 @@ async fn monitor_stream_chat(
                                             .and_then(|t| t.as_str())
                                             .unwrap_or("");
                                         push_channel_stats(
-                                            write_ws,
-                                            identity,
-                                            "youtube",
-                                            video_id,
-                                            viewers,
-                                            true,
+                                            write_ws, identity, "youtube", video_id, viewers, true,
                                             title,
                                         )
                                         .await;
@@ -2587,7 +2770,8 @@ async fn monitor_stream_chat(
                                                 .and_then(|s| s.get("title"))
                                                 .and_then(|t| t.as_str())
                                                 .unwrap_or("Untitled Stream");
-                                            let log = stream_start_message(video_id, started_at, title);
+                                            let log =
+                                                stream_start_message(video_id, started_at, title);
                                             info!("{}", log);
                                             send_stream_start_log(write_ws, identity, &log).await;
                                         }
@@ -2666,9 +2850,17 @@ async fn monitor_stream_chat(
 
 /// Live-chat poll interval bounds (ms). The Data API's `pollingIntervalMillis`
 /// can hand back absurd values under load; clamp both it and the config
-/// fallback to a sane [1s, 60s] range before any jitter is applied.
-const POLL_INTERVAL_MIN_MS: u64 = 1_000;
+/// fallback to a sane [4s, 60s] range before any jitter is applied. The 4s floor
+/// is deliberate: polling live chat faster than ~4s burns Data API quota for no
+/// freshness gain, and a multi-hour stream otherwise exhausts every configured
+/// key's daily quota.
+const POLL_INTERVAL_MIN_MS: u64 = 4_000;
 const POLL_INTERVAL_MAX_MS: u64 = 60_000;
+
+/// How long to sleep once EVERY configured key is quota-exhausted, before
+/// polling again. Quota resets on a ~24h schedule, so a short retry loop would
+/// just hammer a dead API and spam the log; back off a long time instead.
+const QUOTA_EXHAUSTED_BACKOFF_SECS: u64 = 1_800;
 
 /// Clamp a poll interval to [`POLL_INTERVAL_MIN_MS`, `POLL_INTERVAL_MAX_MS`]
 /// then spread it by ±10%. The jitter comes from a cheap time-seeded xorshift
@@ -2689,8 +2881,7 @@ fn jittered_poll_interval_ms(interval_ms: u64) -> u64 {
     x ^= x >> 7;
     x ^= x << 17;
     let offset = (x % (2 * span + 1)) as i64 - span as i64;
-    (clamped as i64 + offset).clamp(POLL_INTERVAL_MIN_MS as i64, POLL_INTERVAL_MAX_MS as i64)
-        as u64
+    (clamped as i64 + offset).clamp(POLL_INTERVAL_MIN_MS as i64, POLL_INTERVAL_MAX_MS as i64) as u64
 }
 
 /// Poll the KEYED YouTube Data API live-chat path until the chat closes. The
@@ -2762,7 +2953,7 @@ async fn poll_keyed_chat(
                             // Full ring rotated with no success: back off instead of
                             // spinning against a quota-exhausted API.
                             let delay = if quota_failures >= key_count {
-                                info!("All configured API keys are quota-exhausted; backing off {}s before polling again.", tuning.quota_backoff_secs);
+                                info!("All configured API keys are quota-exhausted; backing off {}s before polling again.", QUOTA_EXHAUSTED_BACKOFF_SECS);
                                 // Surface a non-blocking banner so the UI shows
                                 // chat is paused on API limits (published once
                                 // per exhausted episode).
@@ -2795,7 +2986,7 @@ async fn poll_keyed_chat(
                                     notified_exhausted,
                                 )
                                 .await;
-                                std::time::Duration::from_secs(tuning.quota_backoff_secs as u64)
+                                std::time::Duration::from_secs(QUOTA_EXHAUSTED_BACKOFF_SECS)
                             } else {
                                 // Per-key consecutive quota failures: back off
                                 // exponentially from the poll retry base
@@ -3035,13 +3226,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Shared session identity: the read loop AND the platform send path read
     // the CURRENT token/instance here, so a reconnect (which swaps this) never
     // leaves stale credentials behind.
-    let identity: Arc<tokio::sync::Mutex<EngineIdentity>> = Arc::new(tokio::sync::Mutex::new(
-        EngineIdentity {
+    let identity: Arc<tokio::sync::Mutex<EngineIdentity>> =
+        Arc::new(tokio::sync::Mutex::new(EngineIdentity {
             auth: cockatiel.auth_token.clone(),
             instance: cockatiel.instance_uuid7.clone(),
             module: cockatiel.config.module_name.clone(),
-        },
-    ));
+        }));
 
     // Register the mod commands with the engine command system: the engine now
     // parses `!ban` / `!timeout` and routes them back with the parsed Command.
@@ -3081,7 +3271,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // OAuth for sending: load app creds + any saved refresh token.
     let oauth_client_id = saved_cfg.google_oauth_client_id.clone().unwrap_or_default();
-    let oauth_client_secret = saved_cfg.google_oauth_client_secret.clone().unwrap_or_default();
+    let oauth_client_secret = saved_cfg
+        .google_oauth_client_secret
+        .clone()
+        .unwrap_or_default();
     let oauth_refresh = saved_cfg.refresh_token.clone().unwrap_or_default();
     let oauth_redirect_port = load_oauth_redirect_port();
     let oauth = OAuthManager::new(
@@ -3183,17 +3376,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // when the worker is saturated the message is dropped
                         // (best-effort) instead of a flood spawning unbounded
                         // tasks.
-                        else if let Some(ModulePayload::SendToPlatforms(send)) = container.payload {
+                            else if let Some(ModulePayload::SendToPlatforms(send)) =
+                                container.payload
+                            {
                             if send_tx_task.try_send(send.msg.clone()).is_err() {
-                                warn!("SendToPlatforms queue full; dropping message: {}", send.msg);
+                                    warn!(
+                                        "SendToPlatforms queue full; dropping message: {}",
+                                        send.msg
+                                    );
                             }
-                        } else if let Some(ModulePayload::PromptResponse(resp)) = container.payload {
+                            } else if let Some(ModulePayload::PromptResponse(resp)) =
+                                container.payload
+                            {
                             // Forward operator answers to the awaiting prompt.
                             let _ = prompt_tx_task.send(resp);
                         }
                         // Routed chat command: the engine parsed `!ban` / `!timeout`
                         // and delivered it here with the parsed Command attached.
-                        else if let Some(ModulePayload::MessagePreProcess(pre)) = container.payload {
+                            else if let Some(ModulePayload::MessagePreProcess(pre)) =
+                                container.payload
+                            {
                             // Receipt ping: confirm delivery to the engine
                             // IMMEDIATELY (pure ack, separate from the stage
                             // echo below) so the engine doesn't resend.
@@ -3213,8 +3415,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let _ = w.send(WsMessage::Binary(rbuf)).await;
                                 }
                             }
-                            let Some(chat) = pre.raw_message else { continue };
-                            let Some(cmd) = chat.command.clone() else { continue };
+                                let Some(chat) = pre.raw_message else {
+                                    continue;
+                                };
+                                let Some(cmd) = chat.command.clone() else {
+                                    continue;
+                                };
                             if cmd.command_name != "ban" && cmd.command_name != "timeout" {
                                 continue;
                             }
@@ -3234,11 +3440,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     auth_token: auth.clone(),
                                     module_name: module.clone(),
                                     module_instance_uuid7: instance.clone(),
-                                    payload: Some(EnginePayload::DatabaseQuery(DatabaseQuery {
+                                        payload: Some(EnginePayload::DatabaseQuery(
+                                            DatabaseQuery {
                                         query_id: qid,
                                         sql: payload.to_string(),
                                         params: vec![],
-                                    })),
+                                            },
+                                        )),
                                 };
                                 let mut qbuf = Vec::new();
                                 if query.encode(&mut qbuf).is_ok() {
@@ -3258,12 +3466,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     auth_token: auth,
                                     module_name: module,
                                     module_instance_uuid7: instance,
-                                    payload: Some(EnginePayload::MessagePreProcess(MessagePreProcess {
+                                        payload: Some(EnginePayload::MessagePreProcess(
+                                            MessagePreProcess {
                                         message_uuid7: pre.message_uuid7,
                                         raw_message: Some(chat),
                                         audio: pre.audio,
                                         audio_type: pre.audio_type,
-                                    })),
+                                            },
+                                        )),
                                 };
                                 let mut rbuf = Vec::new();
                                 if result.encode(&mut rbuf).is_ok() {
@@ -3271,11 +3481,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let _ = w.send(WsMessage::Binary(rbuf)).await;
                                 }
                             }
-                        } else if let Some(ModulePayload::DatabaseQueryResult(res)) = container.payload {
+                            } else if let Some(ModulePayload::DatabaseQueryResult(res)) =
+                                container.payload
+                            {
                             // A `stream_schedule` poll result: forward it to the
                             // stream-control task, which owns the apply logic.
                             if res.query_id == "stream_schedule" {
-                                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&res.result_blob) {
+                                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(
+                                        &res.result_blob,
+                                    ) {
                                     let _ = schedule_tx.try_send(v);
                                 }
                             }
@@ -3344,7 +3558,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 info!("Acquired YouTube refresh token (sending enabled).");
                 save_oauth_refresh_token(&refresh);
             }
-            Ok(Err(e)) => warn!("Could not acquire YouTube OAuth token ({}); sending disabled.", e),
+            Ok(Err(e)) => warn!(
+                "Could not acquire YouTube OAuth token ({}); sending disabled.",
+                e
+            ),
             Err(_) => warn!("YouTube OAuth capture timed out; sending disabled."),
         }
     } else if oauth.has_creds() {
@@ -3400,21 +3617,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 // The read loop forwards the answer here.
-                let control = match tokio::time::timeout(Duration::from_secs(10), schedule_rx.recv()).await {
+                let control =
+                    match tokio::time::timeout(Duration::from_secs(10), schedule_rx.recv()).await {
                     Ok(Some(v)) => v,
                     _ => continue,
                 };
-                let revision = control.get("revision").and_then(|v| v.as_u64()).unwrap_or(0);
+                let revision = control
+                    .get("revision")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 if revision == 0 || revision == last_applied {
                     continue;
                 }
                 let video_id = current_video.lock().unwrap().clone().unwrap_or_default();
-                let (ok, message) = match apply_youtube_stream_control(&oauth, &client, &video_id, &control).await {
+                let (ok, message) = match apply_youtube_stream_control(
+                    &oauth, &client, &video_id, &control,
+                )
+                .await
+                {
                     Ok(m) => (true, m),
                     Err(e) => (false, e),
                 };
                 last_applied = revision;
-                info!("[stream-control] rev {} applied={} — {}", revision, ok, message);
+                info!(
+                    "[stream-control] rev {} applied={} — {}",
+                    revision, ok, message
+                );
                 let status = json!({
                     "platform": "youtube",
                     "revision": revision,
@@ -3451,83 +3679,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut unlisted_ids: Vec<String> = Vec::new();
 
     if let Ok(env_key) = std::env::var("YOUTUBE_API_KEY") {
-        // load_env_file joins list values with "\n"; accept either a single
-        // key or several.
-        for part in env_key.split('\n') {
-            let trimmed = part.trim().to_string();
-            if !trimmed.is_empty() {
-                api_keys.push(trimmed);
-            }
-        }
+        api_keys.extend(split_api_keys(&env_key));
     }
 
-if channel_input.is_empty() || api_keys.is_empty() {
-    // Non-interactive fast path: if a complete saved config exists, use it
-    // without prompting (enables the TUI to supply credentials via file).
+    // Always merge the saved config. The old code skipped it whenever the env
+    // supplied a channel/key, so a single `.env` key silently hid the operator's
+    // configured key ring and every search exhausted that one key.
     if let Some(saved) = load_adapter_config() {
-        if let Some(saved_chan) = saved.channel_id {
-            let mut saved_keys = Vec::new();
-            if let Some(k_list) = saved.api_keys {
-                for k in k_list {
-                    let trimmed = k.trim().to_string();
-                    if !trimmed.is_empty() && !saved_keys.contains(&trimmed) {
-                        saved_keys.push(trimmed);
-                    }
-                }
-            }
-            if let Some(single) = saved.api_key {
-                let trimmed = single.trim().to_string();
-                if !trimmed.is_empty() && !saved_keys.contains(&trimmed) {
-                    saved_keys.push(trimmed);
-                }
-            }
-
-            if !saved_chan.is_empty() && !saved_keys.is_empty() && channel_input.is_empty() && api_keys.is_empty() {
-                info!(
-                    "Using complete saved YouTube configuration for channel '{}' (no prompt).",
-                    saved_chan
-                );
-                channel_input = saved_chan;
-                api_keys = saved_keys;
-                if let Some(saved_unlisted) = saved.unlisted_video_ids {
-                    unlisted_ids = saved_unlisted;
-                }
-            } else if !saved_keys.is_empty() {
-                let confirm = prompt_for_input(
-                    &write_ws_cockatiel,
-                    &mut prompt_rx,
-                    &auth_token,
-                    &module_name,
-                    &instance_uuid,
-                    "Use Saved YouTube Configuration?",
-                    &format!(
-                        "A saved configuration was found:\n\n\
-                         Channel: {}\n\
-                         API key(s): {}\n\n\
-                         Use this configuration?",
-                        saved_chan,
-                        saved_keys.len()
-                    ),
-                    // Empty input_label + boolean kind → true y/n prompt (y accepts, n/Esc
-                    // cancels). The caller treats Some(..) as "yes".
-                    "",
-                    PromptKind::Boolean,
-                    tuning.prompt_timeout_secs,
-                )
-                .await;
-                if let Some(choice) = confirm {
-                    if choice.trim().eq_ignore_ascii_case("y") || choice.trim().eq_ignore_ascii_case("yes") {
-                        channel_input = saved_chan;
-                        api_keys = saved_keys;
-                        if let Some(saved_unlisted) = saved.unlisted_video_ids {
-                            unlisted_ids = saved_unlisted;
-                        }
-                    }
-                }
-            }
+        if channel_input.trim().is_empty() {
+            channel_input = saved.channel_id.unwrap_or_default();
+        }
+        if let Some(saved_keys) = saved.api_keys {
+            api_keys.extend(saved_keys);
+        }
+        if let Some(single) = saved.api_key {
+            api_keys.push(single);
+        }
+        if let Some(saved_unlisted) = saved.unlisted_video_ids {
+            unlisted_ids = saved_unlisted;
         }
     }
-}
+    api_keys = merge_api_keys(api_keys);
+    if !channel_input.trim().is_empty() && !api_keys.is_empty() {
+        info!(
+            "Using saved YouTube setup for channel '{}' with {} access key(s).",
+            channel_input,
+            api_keys.len()
+        );
+    }
 
 if channel_input.is_empty() {
     let input = prompt_for_input(
@@ -3536,10 +3715,16 @@ if channel_input.is_empty() {
         &auth_token,
         &module_name,
         &instance_uuid,
-        "YouTube Channel Configuration",
-        "Enter your YouTube Channel Handle (e.g. @vulbyte), Channel ID (UC...),\n\
-         or a direct Video ID / Stream URL (for unlisted streams).",
-        "Channel Handle, ID, or Video URL",
+            "Connect Cockatiel to your YouTube channel",
+            "Enter your YouTube channel name or channel link.\n\n\
+         Where to find it:\n\
+         1. Open YouTube Studio in your browser.\n\
+         2. Click your profile picture, then \"YouTube Studio\".\n\
+         3. Copy your channel name or the link from the address bar.\n\
+         4. Paste it here and press Enter.\n\n\
+         If you want to watch a private or unlisted stream, paste that video's link instead.\n\n\
+         Press Esc to skip for now.",
+            "Your YouTube channel name or link",
         PromptKind::String,
         tuning.prompt_timeout_secs,
     )
@@ -3550,23 +3735,26 @@ if channel_input.is_empty() {
 }
 
 if api_keys.is_empty() {
-    let input = prompt_for_input(
+        let input = prompt_for_input_with_meta(
         &write_ws_cockatiel,
         &mut prompt_rx,
         &auth_token,
         &module_name,
         &instance_uuid,
-        "YouTube API Key Required",
-        "Enter a YouTube Data API Key for stream discovery and chat monitoring.\n\n\
-         To get a key:\n\
-         1. Go to console.cloud.google.com > APIs & Services > Credentials\n\
-         2. Create an API key\n\
-         3. Enable the YouTube Data API v3\n\n\
-         You can add additional keys later for quota rotation by editing\n\
-         config.json. A valid Data API key is required for both stream\n\
-         discovery and chat monitoring; without it the module can only use\n\
-         already-saved config or a direct video id.",
-        "YouTube Data API Key",
+        "Add a YouTube access key",
+        "Cockatiel needs a YouTube access key from Google to find your stream and read chat.\n\n\
+         1. Open the Google page using the link below.\n\
+         2. Click \"Create credentials\", then choose the key option.\n\
+         3. Copy the key that Google shows you.\n\
+         4. Paste it here and press Enter.\n\n\
+         Keep this key private. Press Esc to skip for now.\n\n\
+         Optional: if you also want Cockatiel to reply in chat and update your stream title,\n\
+         open this module's credential form after setup. Add the app ID and app password\n\
+         from the same Google page, then click \"Allow\" on the Google page so Cockatiel\n\
+         can reply and update your stream. Watching chat does not need this.",
+        "Opens the Google page where you create your access key.",
+        "https://console.cloud.google.com/apis/credentials",
+        "YouTube access key",
         PromptKind::Credential,
         tuning.prompt_timeout_secs,
     )
@@ -3607,24 +3795,23 @@ if key_status == KeyValidity::Invalid {
         "No usable YouTube API key among {} configured. Prompting for a valid key...",
         key_manager.key_count()
     );
-    let new_key = prompt_for_input(
+        let new_key = prompt_for_input_with_meta(
         &write_ws_cockatiel,
         &mut prompt_rx,
         &auth_token,
         &module_name,
         &instance_uuid,
-        "YouTube API Key Required",
-        "Your YouTube Data API key is invalid or missing.\n\n\
-         A valid Data API key is required for both stream discovery and\n\
-         chat monitoring; without it the module can only use already-saved\n\
-         config or a direct video id.\n\n\
-         To get a key:\n\
-         1. Go to console.cloud.google.com > APIs & Services > Credentials\n\
-         2. Create an API key\n\
-         3. Enable the YouTube Data API v3\n\n\
-         Enter your API key below, or press Cancel to continue without a\n\
-         key (already-saved config / direct video id only).",
-        "YouTube Data API Key",
+            "That YouTube access key did not work",
+            "Cockatiel could not use the access key you entered.\n\n\
+         1. Open the Google page using the link below.\n\
+         2. Click \"Create credentials\", then choose the key option.\n\
+         3. Copy the new key and paste it here.\n\
+         4. Press Enter.\n\n\
+         Press Esc to continue without a key. Cockatiel will only use an already-saved\n\
+         setup or a direct video link.",
+            "Opens the Google page where you create your access key.",
+            "https://console.cloud.google.com/apis/credentials",
+            "YouTube access key",
         PromptKind::Credential,
         tuning.prompt_timeout_secs,
     )
@@ -3697,7 +3884,10 @@ let channel_id: String = loop {
         match get_channel_id(&client, &channel_input, &key_manager).await {
             Ok(cid) => TargetOutcome::Valid(cid),
             Err(e) => {
-                error!("Failed to resolve YouTube channel '{}': {}.", channel_input, e);
+                    error!(
+                        "Failed to resolve YouTube channel '{}': {}.",
+                        channel_input, e
+                    );
                 TargetOutcome::Invalid(format!(
                     "target '{}' could not be resolved as a YouTube channel or live stream.",
                     channel_input
@@ -3745,7 +3935,8 @@ let channel_id: String = loop {
                     break String::new();
                 }
                 Some(TieChoice::Remove) => {
-                    setup_log.push_str(&format!("target '{}' invalid — removed\n", channel_input));
+                        setup_log
+                            .push_str(&format!("target '{}' invalid — removed\n", channel_input));
                     let fresh = prompt_for_input(
                         &write_ws_cockatiel,
                         &mut prompt_rx,
@@ -3753,9 +3944,9 @@ let channel_id: String = loop {
                         &module_name,
                         &instance_uuid,
                         "YouTube Channel Configuration",
-                        "Enter your YouTube Channel Handle (e.g. @vulbyte), Channel ID (UC...),\n\
-                         or a direct Video ID / Stream URL (for unlisted streams).",
-                        "Channel Handle, ID, or Video URL",
+                        "Enter your YouTube channel name, channel link, or a video link.\n\n\
+                         Examples: @vulbyte, https://youtube.com/@vulbyte, or a video link.",
+                        "Your YouTube channel name or link",
                         PromptKind::String,
                         tuning.prompt_timeout_secs,
                     )
@@ -3769,6 +3960,13 @@ let channel_id: String = loop {
                     }
                     break String::new();
                 }
+                    Some(TieChoice::Stop) => {
+                        setup_log.push_str(&format!(
+                            "target '{}' invalid — stopped asking for now\n",
+                            channel_input
+                        ));
+                        break String::new();
+                    }
                 Some(TieChoice::Edit) => {
                     let corrected = prompt_for_input(
                         &write_ws_cockatiel,
@@ -3777,8 +3975,8 @@ let channel_id: String = loop {
                         &module_name,
                         &instance_uuid,
                         "Edit YouTube Target",
-                        "Enter the corrected YouTube channel handle, Channel ID, or Video ID / URL.",
-                        "Channel Handle, ID, or Video URL",
+                        "Enter the corrected YouTube channel name or link.",
+                        "Your YouTube channel name or link",
                         PromptKind::String,
                         tuning.prompt_timeout_secs,
                     )
@@ -3849,6 +4047,7 @@ Err(e) => {
 }
 
 // Seamless loop: when a stream ends or disconnects, it automatically loops back to discover new streams
+let mut no_stream_quiet = false;
 loop {
     let streams = if !channel_id.is_empty() {
         info!(
@@ -3858,7 +4057,10 @@ loop {
         match fetch_streams(&client, &channel_id, &key_manager, &unlisted_ids).await {
             Ok(s) => s,
             Err(e) => {
-                error!("Failed to fetch streams: {}. Retrying in {} seconds...", e, tuning.stream_fetch_retry_secs);
+                    error!(
+                        "Failed to fetch streams: {}. Retrying in {} seconds...",
+                        e, tuning.stream_fetch_retry_secs
+                    );
                 tokio::time::sleep(tokio::time::Duration::from_secs(
                     tuning.stream_fetch_retry_secs as u64,
                 ))
@@ -3888,6 +4090,7 @@ loop {
         &module_name,
         &instance_uuid,
         tuning.prompt_timeout_secs,
+            &mut no_stream_quiet,
     )
     .await
     {
@@ -3943,6 +4146,10 @@ mod tests {
 
     #[test]
     fn test_parse_tie_choice() {
+        assert_eq!(parse_tie_choice("1"), Some(TieChoice::Retry));
+        assert_eq!(parse_tie_choice("2"), Some(TieChoice::Ignore));
+        assert_eq!(parse_tie_choice("3"), Some(TieChoice::Remove));
+        assert_eq!(parse_tie_choice("4"), Some(TieChoice::Stop));
         assert_eq!(parse_tie_choice("t"), Some(TieChoice::Retry));
         assert_eq!(parse_tie_choice("try"), Some(TieChoice::Retry));
         assert_eq!(parse_tie_choice("retry"), Some(TieChoice::Retry));
@@ -3995,7 +4202,11 @@ mod tests {
         let sorted = sort_streams_chronologically(&streams);
         let order: Vec<&str> = sorted.iter().map(|s| s.video_id.as_str()).collect();
         // Live first, then upcoming soonest → furthest.
-        assert_eq!(order, vec!["live1", "soon", "mid", "far"], "chronological order");
+        assert_eq!(
+            order,
+            vec!["live1", "soon", "mid", "far"],
+            "chronological order"
+        );
     }
 
     #[test]
@@ -4015,8 +4226,16 @@ mod tests {
         // "test stream" was published 2026-09-29 but schedules in 2028; PROJECT
         // PITT was published later (2026-10-03) and starts tonight at 22:30Z.
         let streams = vec![
-            mk("test-stream", "2026-09-29T06:40:00Z", "2028-09-29T06:40:00Z"),
-            mk("project-pitt", "2026-10-03T17:49:28Z", "2026-10-03T22:30:00Z"),
+            mk(
+                "test-stream",
+                "2026-09-29T06:40:00Z",
+                "2028-09-29T06:40:00Z",
+            ),
+            mk(
+                "project-pitt",
+                "2026-10-03T17:49:28Z",
+                "2026-10-03T22:30:00Z",
+            ),
         ];
         let sorted = sort_streams_chronologically(&streams);
         assert_eq!(
@@ -4035,7 +4254,10 @@ mod tests {
             published_at: start.into(),
             scheduled_start: String::new(),
         };
-        let streams = vec![mk("later", "2026-10-06T00:00:00Z"), mk("earlier", "2026-10-02T00:00:00Z")];
+        let streams = vec![
+            mk("later", "2026-10-06T00:00:00Z"),
+            mk("earlier", "2026-10-02T00:00:00Z"),
+        ];
         let sorted = sort_streams_chronologically(&streams);
         assert_eq!(sorted[0].video_id, "earlier", "falls back to publish date");
         assert_eq!(sorted[1].video_id, "later");
@@ -4132,6 +4354,21 @@ mod tests {
     }
 
     #[test]
+    fn test_env_and_saved_keys_are_merged_and_deduped() {
+        let merged = merge_api_keys(vec![
+            "env-key".into(),
+            "saved-a".into(),
+            "env-key".into(),
+            " saved-b ".into(),
+            "".into(),
+        ]);
+        assert_eq!(merged, vec!["env-key", "saved-a", "saved-b"]);
+        assert_eq!(
+            split_api_keys("a\nb,c,  d  "),
+            vec!["a", "b", "c", "d"]
+        );
+    }
+
     fn test_api_key_manager_rotation() {
         let keys = vec![
             "KEY_A".to_string(),
@@ -4294,7 +4531,17 @@ mod tests {
     fn test_jittered_poll_interval_clamps_and_stays_in_bounds() {
         // Absurd API values must clamp into [1s, 60s] and never escape, however
         // large the requested value (regression: a u64 truncated to u32 first).
-        for requested in [0u64, 1, 999, 1_000, 5_000, 60_000, 60_001, 600_000, u64::MAX] {
+        for requested in [
+            0u64,
+            1,
+            999,
+            1_000,
+            5_000,
+            60_000,
+            60_001,
+            600_000,
+            u64::MAX,
+        ] {
             for _ in 0..64 {
                 let out = jittered_poll_interval_ms(requested);
                 assert!(
@@ -4336,13 +4583,22 @@ mod tests {
     fn passive_mode_slows_the_no_stream_rescan() {
         let mut t = Tuning::default();
         assert!(!t.passive, "passive is off by default");
-        assert_eq!(t.passive_scan_interval_secs, 300, "passive cadence is 5 minutes");
+        assert_eq!(
+            t.passive_scan_interval_secs, 300,
+            "passive cadence is 5 minutes"
+        );
         // Default: the regular scan interval drives the off-air re-scan.
-        assert_eq!(no_stream_scan_interval_secs(&t), t.stream_scan_interval_secs);
+        assert_eq!(
+            no_stream_scan_interval_secs(&t),
+            t.stream_scan_interval_secs
+        );
         assert_eq!(no_stream_scan_interval_secs(&t), 30);
         // Passive: the slow cadence.
         t.passive = true;
-        assert_eq!(no_stream_scan_interval_secs(&t), t.passive_scan_interval_secs);
+        assert_eq!(
+            no_stream_scan_interval_secs(&t),
+            t.passive_scan_interval_secs
+        );
         assert_eq!(no_stream_scan_interval_secs(&t), 300);
         // The serde config carries the same defaults.
         let c = YoutubeAdapterConfig::default();
@@ -4383,22 +4639,14 @@ mod tests {
         assert_eq!(ms.len(), 21);
 
         // The OLD poll-retry default (500) migrates to the new 2000 base...
-        std::fs::write(
-            &path,
-            r#"{"module_specific":{"poll_retry_delay_ms":500}}"#,
-        )
-        .unwrap();
+        std::fs::write(&path, r#"{"module_specific":{"poll_retry_delay_ms":500}}"#).unwrap();
         backfill_tuning_defaults_at(&path);
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["module_specific"]["poll_retry_delay_ms"], 2000);
 
         // ...but an explicit non-default value is left untouched.
-        std::fs::write(
-            &path,
-            r#"{"module_specific":{"poll_retry_delay_ms":750}}"#,
-        )
-        .unwrap();
+        std::fs::write(&path, r#"{"module_specific":{"poll_retry_delay_ms":750}}"#).unwrap();
         backfill_tuning_defaults_at(&path);
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -4418,7 +4666,11 @@ mod tests {
         ensure_env_file_at(&path);
         let created = std::fs::read_to_string(&path).unwrap();
         for key in ENV_KEYS {
-            assert!(created.lines().any(|l| l == format!("{}=", key)), "{} missing", key);
+            assert!(
+                created.lines().any(|l| l == format!("{}=", key)),
+                "{} missing",
+                key
+            );
         }
         #[cfg(unix)]
         {
@@ -4432,9 +4684,16 @@ mod tests {
         std::fs::write(&path, format!("{}{}\nSOME_OTHER=keep\n", first, "abc")).unwrap();
         ensure_env_file_at(&path);
         let merged = std::fs::read_to_string(&path).unwrap();
-        assert!(merged.contains(&format!("{}{}", first, "abc")), "existing value overwritten");
+        assert!(
+            merged.contains(&format!("{}{}", first, "abc")),
+            "existing value overwritten"
+        );
         assert!(merged.contains("SOME_OTHER=keep"), "unrelated key dropped");
-        assert_eq!(merged.matches(&first).count(), 1, "existing key line duplicated");
+        assert_eq!(
+            merged.matches(&first).count(),
+            1,
+            "existing key line duplicated"
+        );
         for key in ENV_KEYS {
             assert!(
                 merged.lines().any(|l| l.starts_with(&format!("{}=", key))),

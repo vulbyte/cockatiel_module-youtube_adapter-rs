@@ -33,21 +33,21 @@
     {
       "env": "",
       "key": "channel_id",
-      "label": "Channel ID / Handle",
+      "label": "Your YouTube channel name or link",
       "list": false,
       "sensitive": false
     },
     {
       "env": "YOUTUBE_API_KEY",
       "key": "api_keys",
-      "label": "API Keys (one per line)",
+      "label": "YouTube access key",
       "list": true,
       "sensitive": true
     },
     {
       "env": "",
       "key": "unlisted_video_ids",
-      "label": "Unlisted Video IDs",
+      "label": "Private or hidden video links",
       "list": true,
       "optional": true,
       "sensitive": false
@@ -55,7 +55,7 @@
     {
       "env": "google_oauth_client_id",
       "key": "google_oauth_client_id",
-      "label": "Google OAuth Client ID (console.cloud.google.com)",
+      "label": "Google app code for replies (optional)",
       "list": false,
       "optional": true,
       "sensitive": true
@@ -63,7 +63,7 @@
     {
       "env": "google_oauth_client_secret",
       "key": "google_oauth_client_secret",
-      "label": "Google OAuth Client Secret",
+      "label": "Google app password for replies (optional)",
       "list": false,
       "optional": true,
       "sensitive": true
@@ -71,16 +71,22 @@
     {
       "env": "refresh_token",
       "key": "refresh_token",
-      "label": "Google OAuth Refresh Token (optional; auto-acquired)",
+      "label": "Google sign-in (automatic)",
       "list": false,
       "optional": true,
       "sensitive": true
     }
   ],
-  "description": "a module for getting and sending messages to youtube",
+  "description": "Connects Cockatiel to YouTube live chat. Google requires a free access key to read chat.",
   "launch_command": "cargo",
   "min_rank": 0,
   "name": "youtube-adapter",
+  "permissions": [
+    "platform:youtube",
+    "adapter:send",
+    "adapter:channel-stats",
+    "adapter:stream-control"
+  ],
   "price": 0,
   "release": {
     "base_url": "https://github.com/vulbyte/cockatiel_module-youtube_adapter-rs/releases/download",
@@ -88,12 +94,6 @@
     "tag": "v0.1.0"
   },
   "root_file": "./src/main.rs",
-  "version": "0.1.0",
-  "permissions": [
-    "platform:youtube",
-    "adapter:send",
-    "adapter:channel-stats",
-    "adapter:stream-control"
-  ],
-  "setup_url": "https://console.cloud.google.com/apis/credentials"
+  "setup_url": "https://console.cloud.google.com/apis/credentials",
+  "version": "0.1.0"
 }
