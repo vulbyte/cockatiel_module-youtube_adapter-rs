@@ -218,3 +218,6 @@ target/
 # Runtime config — contains secrets (tokens/oauth). Never commit.
 config.json
 .env
+
+# editor/backup files
+*.orig

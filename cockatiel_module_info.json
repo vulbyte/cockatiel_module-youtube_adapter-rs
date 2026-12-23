@@ -85,7 +85,8 @@
     "platform:youtube",
     "adapter:send",
     "adapter:channel-stats",
-    "adapter:stream-control"
+    "adapter:stream-control",
+    "adapter:poll"
   ],
   "price": 0,
   "release": {
@@ -95,5 +96,6 @@
   },
   "root_file": "./src/main.rs",
   "setup_url": "https://console.cloud.google.com/apis/credentials",
-  "version": "0.1.0"
+  "version": "0.1.0",
+  "adapter": true
 }

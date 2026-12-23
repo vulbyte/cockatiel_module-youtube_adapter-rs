@@ -7,7 +7,7 @@ use prost::Message as ProstMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,25 @@ type WsWriteHalf = futures_util::stream::SplitSink<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     WsMessage,
 >;
+
+/// Enqueue a drain marker (bounded wait so a full queue still drains) and wait
+/// (bounded) for the worker to acknowledge it after earlier sends complete.
+async fn request_outbound_drain<T>(
+    tx: &mpsc::Sender<T>,
+    marker: impl FnOnce(tokio::sync::oneshot::Sender<()>) -> T,
+    timeout: Duration,
+) {
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    match tokio::time::timeout(timeout, tx.send(marker(ack_tx))).await {
+        Ok(Ok(())) => match tokio::time::timeout(timeout, ack_rx).await {
+            Ok(Ok(())) => info!("Outbound queue drained"),
+            Ok(Err(_)) => warn!("Outbound drain worker dropped before acknowledging"),
+            Err(_) => warn!("Timed out waiting for outbound queue to drain"),
+        },
+        Ok(Err(_)) => warn!("Outbound queue closed during shutdown drain"),
+        Err(_) => warn!("Timed out enqueueing outbound drain marker"),
+    }
+}
 
 /// The module's engine-session identity (auth token + assigned instance + name).
 /// Held in a shared Mutex so a reconnect can swap it in place and every other
@@ -53,21 +72,52 @@ async fn register_commands(
         module_name: module.clone(),
         module_instance_uuid7: instance.clone(),
         payload: Some(EnginePayload::Commands(Commands {
-            commands: vec![Command {
-                command_name: "timeout".to_string(),
-                command_flag: "!".to_string(),
-                command_description: "timeout a user".to_string(),
-                command_flags: vec![],
-            }],
+            commands: vec![
+                Command {
+                    command_name: "ban".to_string(),
+                    command_flag: "!".to_string(),
+                    command_description: "ban a user".to_string(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                },
+                Command {
+                    command_name: "timeout".to_string(),
+                    command_flag: "!".to_string(),
+                    command_description: "timeout a user".to_string(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                },
+                Command {
+                    command_name: "kick".to_string(),
+                    command_flag: "!".to_string(),
+                    command_description: "kick a user".to_string(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                },
+                Command {
+                    command_name: "unban".to_string(),
+                    command_flag: "!".to_string(),
+                    command_description: "unban a user".to_string(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                },
+                Command {
+                    command_name: "untimeout".to_string(),
+                    command_flag: "!".to_string(),
+                    command_description: "remove a timeout from a user".to_string(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                },
+            ],
             alert_on_unknown_command: false,
         })),
     };
     let mut cbuf = Vec::new();
     if commands.encode(&mut cbuf).is_ok() {
         let mut w = write.lock().await;
-        let _ = w.send(WsMessage::Binary(cbuf.into())).await;
+        let _ = w.send(WsMessage::Binary(cbuf)).await;
     }
-    info!("registered !timeout command");
+    info!("registered !ban, !timeout, !kick, !unban and !untimeout commands");
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -134,6 +184,12 @@ struct YoutubeAdapterConfig {
     prompt_timeout_secs: u32,
     #[serde(default = "YoutubeAdapterConfig::stream_control_poll_secs")]
     stream_control_poll_secs: u32,
+    #[serde(default = "YoutubeAdapterConfig::stream_live_poll_secs")]
+    stream_live_poll_secs: u32,
+    #[serde(default = "YoutubeAdapterConfig::poll_control_poll_secs")]
+    poll_control_poll_secs: u32,
+    #[serde(default = "YoutubeAdapterConfig::poll_status_interval_secs")]
+    poll_status_interval_secs: u32,
 }
 
 impl YoutubeAdapterConfig {
@@ -200,6 +256,15 @@ impl YoutubeAdapterConfig {
     fn stream_control_poll_secs() -> u32 {
         10
     }
+    fn stream_live_poll_secs() -> u32 {
+        5
+    }
+    fn poll_control_poll_secs() -> u32 {
+        2
+    }
+    fn poll_status_interval_secs() -> u32 {
+        5
+    }
 }
 
 impl Default for YoutubeAdapterConfig {
@@ -234,6 +299,9 @@ impl Default for YoutubeAdapterConfig {
             passive_scan_interval_secs: Self::passive_scan_interval_secs(),
             prompt_timeout_secs: Self::prompt_timeout_secs(),
             stream_control_poll_secs: Self::stream_control_poll_secs(),
+            stream_live_poll_secs: Self::stream_live_poll_secs(),
+            poll_control_poll_secs: Self::poll_control_poll_secs(),
+            poll_status_interval_secs: Self::poll_status_interval_secs(),
         }
     }
 }
@@ -265,6 +333,9 @@ struct Tuning {
     passive_scan_interval_secs: u32,
     prompt_timeout_secs: u32,
     stream_control_poll_secs: u32,
+    stream_live_poll_secs: u32,
+    poll_control_poll_secs: u32,
+    poll_status_interval_secs: u32,
 }
 
 impl Default for Tuning {
@@ -292,6 +363,9 @@ impl Default for Tuning {
             passive_scan_interval_secs: YoutubeAdapterConfig::passive_scan_interval_secs(),
             prompt_timeout_secs: YoutubeAdapterConfig::prompt_timeout_secs(),
             stream_control_poll_secs: YoutubeAdapterConfig::stream_control_poll_secs(),
+            stream_live_poll_secs: YoutubeAdapterConfig::stream_live_poll_secs(),
+            poll_control_poll_secs: YoutubeAdapterConfig::poll_control_poll_secs(),
+            poll_status_interval_secs: YoutubeAdapterConfig::poll_status_interval_secs(),
         }
     }
 }
@@ -321,6 +395,9 @@ impl From<&YoutubeAdapterConfig> for Tuning {
             passive_scan_interval_secs: cfg.passive_scan_interval_secs,
             prompt_timeout_secs: cfg.prompt_timeout_secs,
             stream_control_poll_secs: cfg.stream_control_poll_secs,
+            stream_live_poll_secs: cfg.stream_live_poll_secs,
+            poll_control_poll_secs: cfg.poll_control_poll_secs,
+            poll_status_interval_secs: cfg.poll_status_interval_secs,
         }
     }
 }
@@ -410,8 +487,7 @@ impl ApiKeyManager {
         false
     }
 
-    fn is_key_error(json: &serde_json::Value) -> bool {
-        const NON_KEY_REASONS: [&str; 5] = [
+    fn is_key_error(json: &serde_json::Value) -> bool {        const NON_KEY_REASONS: [&str; 5] = [
             "livechatended",
             "livechatdisabled",
             "livechatnotfound",
@@ -455,6 +531,57 @@ impl ApiKeyManager {
             }
         }
         Self::is_quota_error(json)
+    }
+
+    /// True when Google rejected the request for permission reasons rather
+    /// than because the key is exhausted/invalid. These MUST NOT rotate keys:
+    /// every key on the same project fails identically until the API is enabled
+    /// or the key's restrictions are fixed.
+    fn is_permission_error(json: &serde_json::Value) -> bool {
+        let Some(err) = json.get("error") else {
+            return false;
+        };
+        if let Some(errors) = err.get("errors").and_then(|e| e.as_array()) {
+            for e in errors {
+                let reason = e
+                    .get("reason")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if reason == "forbidden" || reason == "permission_denied" {
+                    return true;
+                }
+            }
+        }
+        if let Some(status) = err.get("status").and_then(|s| s.as_str()) {
+            if status.eq_ignore_ascii_case("permission_denied") {
+                return true;
+            }
+        }
+        err.get("message")
+            .and_then(|m| m.as_str())
+            .map(|m| {
+                let lower = m.to_lowercase();
+                lower.contains("permission denied")
+                    || lower.contains("has not been used in project")
+                    || lower.contains("is disabled")
+            })
+            .unwrap_or(false)
+    }
+}
+
+/// Initial and maximum delay between scans after YouTube denies the API key's
+/// project permission. The first retry waits a minute, then doubles (2m, 4m,
+/// 8m) and caps at 10m so an operator has time to enable the API / fix the key
+/// restrictions without the adapter hammering the endpoint every 30s.
+const PERMISSION_BACKOFF_INITIAL_SECS: u32 = 60;
+const PERMISSION_BACKOFF_MAX_SECS: u32 = 600;
+
+fn next_permission_backoff_secs(current: u32) -> u32 {
+    if current == 0 {
+        PERMISSION_BACKOFF_INITIAL_SECS
+    } else {
+        current.saturating_mul(2).min(PERMISSION_BACKOFF_MAX_SECS)
     }
 }
 
@@ -565,30 +692,31 @@ async fn any_api_key_valid(client: &reqwest::Client, keys: &ApiKeyManager) -> Ke
 
 /// Build a moderator query from the engine-routed command. The engine already
 /// parsed + routed `!ban`/`!timeout`; here we map command_name -> query and
-/// extract the target/reason from the message args (no re-parsing).
+/// extract the target/reason from the engine's `raw_args` (no re-parsing).
 fn build_mod_query(
     command_name: &str,
-    message: &str,
+    raw_args: &str,
     author: &str,
+    channel_id: &str,
     default_timeout_secs: i32,
 ) -> Option<(String, serde_json::Value)> {
-    let mut tokens = message.trim().split_whitespace();
-    let _cmd = tokens.next()?;
+    let mut tokens = raw_args.split_whitespace();
     match command_name {
         "ban" => {
             let target = tokens.next()?.trim_start_matches('@').to_string();
             if target.is_empty() {
                 return None;
             }
-            return Some((
+            Some((
                 "mod_ban".to_string(),
                 serde_json::json!({
                     "platform": "youtube",
                     "handle": target,
                     "reason": tokens.collect::<Vec<_>>().join(" "),
+                    "channel_id": channel_id,
                     "actor": { "platform": "youtube", "handle": author },
                 }),
-            ));
+            ))
         }
 
         "timeout" => {
@@ -613,19 +741,465 @@ fn build_mod_query(
                     reason = rest.join(" ");
                 }
             }
-            return Some((
+            Some((
                 "mod_timeout".to_string(),
                 serde_json::json!({
                     "platform": "youtube",
                     "handle": target,
                     "duration_secs": duration_secs,
                     "reason": reason,
+                    "channel_id": channel_id,
                     "actor": { "platform": "youtube", "handle": author },
                 }),
-            ));
+            ))
+        }
+
+        "kick" => {
+            let target = tokens.next()?.trim_start_matches('@').to_string();
+            if target.is_empty() {
+                return None;
+            }
+            let reason = tokens.collect::<Vec<_>>().join(" ");
+            Some((
+                "mod_kick".to_string(),
+                serde_json::json!({
+                    "platform": "youtube",
+                    "handle": target,
+                    "reason": reason,
+                    "channel_id": channel_id,
+                    "actor": { "platform": "youtube", "handle": author },
+                }),
+            ))
+        }
+
+        "unban" => {
+            let target = tokens.next()?.trim_start_matches('@').to_string();
+            if target.is_empty() {
+                return None;
+            }
+            let reason = tokens.collect::<Vec<_>>().join(" ");
+            Some((
+                "mod_unban".to_string(),
+                serde_json::json!({
+                    "platform": "youtube",
+                    "handle": target,
+                    "reason": reason,
+                    "channel_id": channel_id,
+                    "actor": { "platform": "youtube", "handle": author },
+                }),
+            ))
+        }
+
+        "untimeout" => {
+            let target = tokens.next()?.trim_start_matches('@').to_string();
+            if target.is_empty() {
+                return None;
+            }
+            let reason = tokens.collect::<Vec<_>>().join(" ");
+            Some((
+                "mod_untimeout".to_string(),
+                serde_json::json!({
+                    "platform": "youtube",
+                    "handle": target,
+                    "reason": reason,
+                    "channel_id": channel_id,
+                    "actor": { "platform": "youtube", "handle": author },
+                }),
+            ))
         }
 
         _ => None,
+    }
+}
+
+const YOUTUBE_BAN_URL: &str =
+    "https://www.googleapis.com/youtube/v3/liveChat/bans?part=snippet";
+const YOUTUBE_BAN_DELETE_URL: &str = "https://www.googleapis.com/youtube/v3/liveChat/bans";
+const YOUTUBE_MESSAGE_DELETE_URL: &str =
+    "https://www.googleapis.com/youtube/v3/liveChat/messages";
+const YOUTUBE_RECENT_MESSAGES_CAP: usize = 50;
+const YOUTUBE_KICK_DELETE_CAP: usize = 20;
+const YOUTUBE_AUTHOR_MAP_CAP: usize = 4096;
+const YOUTUBE_BAN_DURATION_MAX_SECS: i64 = 86_400;
+
+type YoutubeAuthorMap = Arc<Mutex<HashMap<String, String>>>;
+type YoutubeRecentMessages = Arc<Mutex<HashMap<String, VecDeque<String>>>>;
+type YoutubeBanMap = Arc<Mutex<HashMap<String, String>>>;
+
+fn clamp_youtube_ban_duration(duration_secs: i64) -> i32 {
+    duration_secs.clamp(1, YOUTUBE_BAN_DURATION_MAX_SECS) as i32
+}
+
+fn build_youtube_ban_body(
+    chat_id: &str,
+    channel_id: &str,
+    duration_secs: Option<i64>,
+) -> serde_json::Value {
+    match duration_secs {
+        Some(secs) => json!({
+            "snippet": {
+                "liveChatId": chat_id,
+                "type": "temporary",
+                "banDurationSeconds": clamp_youtube_ban_duration(secs),
+                "bannedUserDetails": { "channelId": channel_id },
+            }
+        }),
+        None => json!({
+            "snippet": {
+                "liveChatId": chat_id,
+                "type": "permanent",
+                "bannedUserDetails": { "channelId": channel_id },
+            }
+        }),
+    }
+}
+
+fn youtube_ban_delete_url(ban_id: &str) -> String {
+    format!("{}?id={}", YOUTUBE_BAN_DELETE_URL, urlencode(ban_id))
+}
+
+fn youtube_message_delete_url(message_id: &str) -> String {
+    format!(
+        "{}?id={}",
+        YOUTUBE_MESSAGE_DELETE_URL,
+        urlencode(message_id)
+    )
+}
+
+fn remember_youtube_author(map: &mut HashMap<String, String>, display_name: &str, channel_id: &str) {
+    let display_name = display_name.trim();
+    let channel_id = channel_id.trim();
+    if display_name.is_empty() || channel_id.is_empty() {
+        return;
+    }
+    for key in [display_name.to_string(), display_name.to_ascii_lowercase()] {
+        if !map.contains_key(&key) && map.len() >= YOUTUBE_AUTHOR_MAP_CAP {
+            if let Some(evict) = map.keys().next().cloned() {
+                map.remove(&evict);
+            }
+        }
+        map.insert(key, channel_id.to_string());
+    }
+}
+
+fn remember_youtube_message(
+    map: &mut HashMap<String, VecDeque<String>>,
+    channel_id: &str,
+    message_id: &str,
+) {
+    let channel_id = channel_id.trim();
+    let message_id = message_id.trim();
+    if channel_id.is_empty() || message_id.is_empty() {
+        return;
+    }
+    let queue = map.entry(channel_id.to_string()).or_default();
+    if queue.back().map(|id| id == message_id).unwrap_or(false) {
+        return;
+    }
+    if !queue.iter().any(|id| id == message_id) {
+        queue.push_back(message_id.to_string());
+    }
+    while queue.len() > YOUTUBE_RECENT_MESSAGES_CAP {
+        queue.pop_front();
+    }
+}
+
+fn resolve_youtube_channel_id(map: &HashMap<String, String>, handle: &str) -> Option<String> {
+    let handle = handle.trim().trim_start_matches('@');
+    if handle.is_empty() {
+        return None;
+    }
+    map.get(handle)
+        .or_else(|| map.get(&handle.to_ascii_lowercase()))
+        .cloned()
+        .or_else(|| {
+            map.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(handle))
+                .map(|(_, v)| v.clone())
+        })
+}
+
+const DEFAULT_YOUTUBE_UNBAN_REQUESTS_PATH: &str = "youtube_unban_requests.txt";
+
+fn youtube_unban_requests_path() -> String {
+    std::env::var("YOUTUBE_UNBAN_REQUESTS_PATH")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| DEFAULT_YOUTUBE_UNBAN_REQUESTS_PATH.to_string())
+}
+
+/// Append one human-readable line for every unban request so a moderator can
+/// finish it manually in YouTube Studio when the native API cannot (no stored
+/// ban id, expired session, temporary ban, etc.).
+fn record_youtube_unban_request_at(
+    path: &str,
+    handle: &str,
+    channel_id: &str,
+    reason: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    let line = format!(
+        "{} | platform=youtube | unban requested | handle={} | channel_id={} | reason={}\n",
+        now_utc_iso(),
+        handle.trim(),
+        channel_id.trim(),
+        reason.trim().replace('\n', " ")
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("open {} failed: {e}", path))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("write {} failed: {e}", path))
+}
+
+fn record_youtube_unban_request(handle: &str, channel_id: &str, reason: &str) {
+    let path = youtube_unban_requests_path();
+    match record_youtube_unban_request_at(&path, handle, channel_id, reason) {
+        Ok(()) => info!(
+            "YouTube unban request for '{}' recorded in {} for manual moderator follow-up",
+            handle, path
+        ),
+        Err(e) => warn!(
+            "YouTube unban request for '{}' could not be saved to {}: {}",
+            handle, path, e
+        ),
+    }
+}
+
+/// Apply a recorded moderation action to YouTube via the liveChat Data API
+/// using the adapter's OAuth token and the handle -> channelId / recent-message
+/// maps populated while polling chat.
+#[allow(clippy::too_many_arguments)]
+async fn execute_native_mod_action(
+    oauth: &OAuthManager,
+    client: &reqwest::Client,
+    live_chat: &Arc<Mutex<Option<String>>>,
+    author_ids: &YoutubeAuthorMap,
+    recent_messages: &YoutubeRecentMessages,
+    ban_ids: &YoutubeBanMap,
+    payload: &serde_json::Value,
+) {
+    let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let handle = payload.get("handle").and_then(|v| v.as_str()).unwrap_or("");
+    let reason = payload
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let request_channel_id = payload
+        .get("channel_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if action == "unban" {
+        record_youtube_unban_request(handle, request_channel_id, reason);
+    }
+
+    if action == "untimeout" {
+        warn!(
+            "YouTube untimeout for '{}': temporary bans auto-expire and cannot be removed via the API — ignoring",
+            handle
+        );
+        return;
+    }
+
+    let Some(chat_id) = live_chat.lock().unwrap().clone() else {
+        warn!(
+            "YouTube moderation {} for '{}' skipped: no active live chat",
+            action, handle
+        );
+        return;
+    };
+
+    let target_channel_id = {
+        let map = author_ids.lock().unwrap();
+        resolve_youtube_channel_id(&map, handle)
+    };
+
+    match action {
+        "ban" | "timeout" | "kick" => {
+            let Some(target_channel_id) = target_channel_id else {
+                warn!(
+                    "YouTube moderation {} for '{}': no channelId observed for this display name yet (the user must chat once first)",
+                    action, handle
+                );
+                return;
+            };
+            let access = match oauth.ensure_access_token(client).await {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!(
+                        "YouTube moderation {} for '{}' skipped: could not obtain access token: {}",
+                        action, handle, e
+                    );
+                    return;
+                }
+            };
+
+            if action == "kick" {
+                let ids: Vec<String> = {
+                    let map = recent_messages.lock().unwrap();
+                    map.get(&target_channel_id)
+                        .map(|q| {
+                            q.iter()
+                                .take(YOUTUBE_KICK_DELETE_CAP)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                if ids.is_empty() {
+                    warn!(
+                        "YouTube kick for '{}' (channel {}): no recent tracked messages to delete",
+                        handle, target_channel_id
+                    );
+                    return;
+                }
+                let total = ids.len();
+                let mut deleted = 0usize;
+                for id in ids {
+                    let res = client
+                        .delete(youtube_message_delete_url(&id))
+                        .bearer_auth(&access)
+                        .timeout(Duration::from_secs(15))
+                        .send()
+                        .await;
+                    match res {
+                        Ok(r) if r.status().is_success() => deleted += 1,
+                        Ok(r) => warn!(
+                            "YouTube kick delete of message {} failed: {}",
+                            id,
+                            r.status()
+                        ),
+                        Err(e) => warn!("YouTube kick delete of message {} failed: {}", id, e),
+                    }
+                }
+                info!(
+                    "YouTube kick for '{}' (channel {}): deleted {}/{} tracked recent messages",
+                    handle, target_channel_id, deleted, total
+                );
+                return;
+            }
+
+            let duration_secs = if action == "timeout" {
+                Some(
+                    payload
+                        .get("duration_secs")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(300),
+                )
+            } else {
+                None
+            };
+            let body = build_youtube_ban_body(&chat_id, &target_channel_id, duration_secs);
+            let res = match client
+                .post(YOUTUBE_BAN_URL)
+                .bearer_auth(&access)
+                .json(&body)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(
+                        "YouTube moderation {} for '{}' failed: {}",
+                        action, handle, e
+                    );
+                    return;
+                }
+            };
+            let status = res.status();
+            let value = res.json::<serde_json::Value>().await.unwrap_or_default();
+            if !status.is_success() {
+                warn!(
+                    "YouTube moderation {} for '{}' failed ({}): {}",
+                    action, handle, status, value
+                );
+                return;
+            }
+            let ban_id = value
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !ban_id.is_empty() {
+                ban_ids
+                    .lock()
+                    .unwrap()
+                    .insert(target_channel_id.clone(), ban_id.clone());
+                info!(
+                    "YouTube moderation {} applied to '{}' (channel {}, ban id {})",
+                    action, handle, target_channel_id, ban_id
+                );
+            } else {
+                warn!(
+                    "YouTube moderation {} applied to '{}' but response had no ban id; unban will be unavailable",
+                    action, handle
+                );
+            }
+            let _ = reason;
+        }
+        "unban" => {
+            let Some(target_channel_id) = target_channel_id else {
+                warn!(
+                    "YouTube unban for '{}': no channelId observed for this display name",
+                    handle
+                );
+                return;
+            };
+            let ban_id = ban_ids.lock().unwrap().get(&target_channel_id).cloned();
+            let Some(ban_id) = ban_id else {
+                warn!(
+                    "YouTube unban for '{}' (channel {}): no stored ban id (unknown or already removed)",
+                    handle, target_channel_id
+                );
+                return;
+            };
+            let access = match oauth.ensure_access_token(client).await {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!(
+                        "YouTube unban for '{}' skipped: could not obtain access token: {}",
+                        handle, e
+                    );
+                    return;
+                }
+            };
+            let res = client
+                .delete(youtube_ban_delete_url(&ban_id))
+                .bearer_auth(&access)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await;
+            match res {
+                Ok(r) if r.status().is_success() => {
+                    ban_ids.lock().unwrap().remove(&target_channel_id);
+                    info!(
+                        "YouTube unban applied to '{}' (channel {}, ban id {})",
+                        handle, target_channel_id, ban_id
+                    );
+                }
+                Ok(r) => {
+                    let status = r.status();
+                    let text = r.text().await.unwrap_or_default();
+                    warn!(
+                        "YouTube unban for '{}' (ban id {}) failed ({}): {}",
+                        handle, ban_id, status, text
+                    );
+                }
+                Err(e) => warn!(
+                    "YouTube unban for '{}' (ban id {}) failed: {}",
+                    handle, ban_id, e
+                ),
+            }
+        }
+        other => warn!(
+            "YouTube moderation: unknown action '{}' for '{}'",
+            other, handle
+        ),
     }
 }
 
@@ -647,7 +1221,7 @@ fn backfill_tuning_defaults_at(path: &std::path::Path) {
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     let before = ms.clone();
-    let defaults: [(&str, i32); 20] = [
+    let defaults: [(&str, i32); 23] = [
         ("default_timeout_secs", 300),
         ("http_timeout_secs", 15),
         ("token_expiry_margin_secs", 60),
@@ -668,6 +1242,9 @@ fn backfill_tuning_defaults_at(path: &std::path::Path) {
         ("stream_scan_interval_secs", 30),
         ("passive_scan_interval_secs", 300),
         ("prompt_timeout_secs", 300),
+        ("stream_live_poll_secs", 5),
+        ("poll_control_poll_secs", 2),
+        ("poll_status_interval_secs", 5),
     ];
     for (key, value) in defaults {
         if ms.get(key).is_none() {
@@ -789,6 +1366,7 @@ fn load_adapter_config() -> Option<YoutubeAdapterConfig> {
         stream_fetch_retry_secs: settings.stream_fetch_retry_secs,
         stream_scan_interval_secs: settings.stream_scan_interval_secs,
         prompt_timeout_secs: settings.prompt_timeout_secs,
+        stream_live_poll_secs: settings.stream_live_poll_secs,
         ..Default::default()
     };
     if cfg.channel_id.is_none() {
@@ -1536,8 +2114,11 @@ async fn fetch_streams(
     channel_id: &str,
     keys: &ApiKeyManager,
     unlisted_video_ids: &[String],
-) -> Result<Vec<StreamInfo>, Box<dyn std::error::Error>> {
+) -> Result<(Vec<StreamInfo>, bool), Box<dyn std::error::Error>> {
     let mut all_streams = Vec::new();
+    // Set when the Search API rejects the key's project permission. The caller
+    // uses this to emit one notice and back off instead of retrying every 30s.
+    let mut permission_denied = false;
 
     // 1. Fetch any configured unlisted/direct stream IDs first
     for vid in unlisted_video_ids {
@@ -1561,7 +2142,7 @@ async fn fetch_streams(
     if !channel_id.is_empty() {
         let event_types = vec!["live", "upcoming"];
 
-        for event_type in event_types {
+        'event: for event_type in event_types {
             let max_key_rotations = keys.key_count().max(1);
             for _ in 0..max_key_rotations {
                 let api_key = keys.current_key();
@@ -1573,6 +2154,13 @@ async fn fetch_streams(
                 match client.get(&url).send().await {
                     Ok(res) => {
                         if let Ok(json) = res.json::<serde_json::Value>().await {
+                            // Permission is a project/key-restriction problem,
+                            // not a per-key quota: rotating would just fail the
+                            // same way on the next key.
+                            if ApiKeyManager::is_permission_error(&json) {
+                                permission_denied = true;
+                                break 'event;
+                            }
                             if ApiKeyManager::is_key_error(&json) {
                                 warn!(
                                     "YouTube Search API quota exceeded for eventType={}. Rotating API key...",
@@ -1661,7 +2249,7 @@ async fn fetch_streams(
         }
     }
 
-    Ok(all_streams)
+    Ok((all_streams, permission_denied))
 }
 
 /// Send a Prompt to the engine (forwarded to connected UIs) and wait for the
@@ -1774,6 +2362,7 @@ async fn prompt_for_input_with_meta(
         link: link.to_string(),
         input_label: input_label.to_string(),
         prompt_type: prompt_type as i32,
+        fields: Vec::new(),
     };
     let container = ContainerForEngine {
         version: 3,
@@ -1792,7 +2381,7 @@ async fn prompt_for_input_with_meta(
     }
     {
         let mut w = write_ws.lock().await;
-        if w.send(WsMessage::Binary(buf.into())).await.is_err() {
+        if w.send(WsMessage::Binary(buf)).await.is_err() {
             warn!(
                 "Could not send '{}' prompt to the engine — no UI can answer it. \
                  Is the TUI connected?",
@@ -1876,6 +2465,60 @@ fn sort_streams_chronologically(streams: &[StreamInfo]) -> Vec<StreamInfo> {
     sorted
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectAction {
+    QuietSkip,
+    PromptNoStream,
+    AutoSelectSingle,
+    PromptList,
+}
+
+fn select_stream_action(stream_count: usize, force_prompt: bool, no_stream_quiet: bool) -> SelectAction {
+    if stream_count == 0 {
+        if no_stream_quiet && !force_prompt {
+            SelectAction::QuietSkip
+        } else {
+            SelectAction::PromptNoStream
+        }
+    } else if stream_count == 1 && !force_prompt {
+        SelectAction::AutoSelectSingle
+    } else {
+        SelectAction::PromptList
+    }
+}
+
+fn manual_override_active(value: &serde_json::Value) -> bool {
+    value.get("manual_override").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn go_live_rising_edge(previous: bool, current: bool) -> bool {
+    !previous && current
+}
+
+fn take_go_live_change(rx: &mut tokio::sync::watch::Receiver<u64>) -> bool {
+    if rx.has_changed().unwrap_or(false) {
+        let _ = rx.borrow_and_update();
+        true
+    } else {
+        false
+    }
+}
+
+async fn sleep_or_go_live(rx: &mut tokio::sync::watch::Receiver<u64>, dur: Duration) -> bool {
+    if take_go_live_change(rx) {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => false,
+        res = rx.changed() => {
+            if res.is_ok() {
+                let _ = rx.borrow_and_update();
+            }
+            true
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn select_stream(
     streams: &[StreamInfo],
@@ -1890,6 +2533,7 @@ async fn select_stream(
     instance_uuid: &str,
     prompt_timeout_secs: u32,
     no_stream_quiet: &mut bool,
+    force_prompt: bool,
 ) -> Option<StreamInfo> {
     // Order the selection prompt chronologically: the soonest scheduled stream
     // first, the furthest-out last. Live streams sort ahead of upcoming (they
@@ -1897,12 +2541,11 @@ async fn select_stream(
     // read this sorted list, so the number the operator picks maps to the
     // stream they expect.
     let sorted = sort_streams_chronologically(streams);
+    let action = select_stream_action(streams.len(), force_prompt, *no_stream_quiet);
+    if action == SelectAction::QuietSkip {
+        return None;
+    }
     if streams.is_empty() {
-        // Once the operator asks Cockatiel to keep scanning quietly, stop
-        // reopening this prompt every scan interval.
-        if *no_stream_quiet {
-            return None;
-        }
         println!("\n==================================================");
         println!("        No Streams Currently Found                ");
         println!("==================================================");
@@ -1997,6 +2640,17 @@ async fn select_stream(
     // A stream is visible again: re-enable the no-stream prompt for later.
     *no_stream_quiet = false;
 
+    // Exactly one stream needs no choice: auto-select it and skip the prompt,
+    // unless a go-live request explicitly asked to re-prompt.
+    if action == SelectAction::AutoSelectSingle {
+        let stream = sorted[0].clone();
+        println!(
+            "    > Auto-selected the only stream: {} (ID: {})",
+            stream.title, stream.video_id
+        );
+        return Some(stream);
+    }
+
     println!("\n==================================================");
     println!("        Available YouTube Streams                 ");
     println!("==================================================");
@@ -2019,7 +2673,7 @@ async fn select_stream(
     println!("    > If no selection is made, the newest stream will be auto-selected.\n");
 
     // Ask the operator (via a Prompt) for a selection.
-    let mut details = format!("Select a stream to monitor.\n\n");
+    let mut details = "Select a stream to monitor.\n\n".to_string();
     for (i, stream) in sorted.iter().enumerate() {
         details.push_str(&format!(
             "{}: {} ({})\n",
@@ -2152,6 +2806,779 @@ async fn send_to_youtube(
     } else {
         let text = resp.text().await.unwrap_or_default();
         Err(format!("YouTube API {}: {}", status, text))
+    }
+}
+
+const YOUTUBE_POLL_TITLE_MAX_CHARS: usize = 100;
+const YOUTUBE_POLL_OPTION_MAX_CHARS: usize = 35;
+const YOUTUBE_POLL_MAX_OPTIONS: usize = 4;
+const YOUTUBE_POLL_TRANSITION_URL: &str =
+    "https://www.googleapis.com/youtube/v3/liveChat/messages/transition";
+
+fn truncate_youtube_poll_text(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    let mut out: String = chars.into_iter().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedPoll {
+    title: String,
+    options: Vec<String>,
+}
+
+fn prepare_youtube_poll(title: &str, options: &[String]) -> Result<PreparedPoll, String> {
+    let title = truncate_youtube_poll_text(title.trim(), YOUTUBE_POLL_TITLE_MAX_CHARS);
+    let mut choices: Vec<String> = options
+        .iter()
+        .map(|o| truncate_youtube_poll_text(o.trim(), YOUTUBE_POLL_OPTION_MAX_CHARS))
+        .collect();
+    if choices.len() > YOUTUBE_POLL_MAX_OPTIONS {
+        choices.truncate(YOUTUBE_POLL_MAX_OPTIONS);
+    }
+    if choices.len() < 2 {
+        return Err("YouTube polls require at least 2 options".to_string());
+    }
+    Ok(PreparedPoll {
+        title,
+        options: choices,
+    })
+}
+
+fn build_youtube_poll_create_body(
+    chat_id: &str,
+    title: &str,
+    options: &[String],
+) -> serde_json::Value {
+    json!({
+        "snippet": {
+            "liveChatId": chat_id,
+            "type": "pollEvent",
+            "pollDetails": {
+                "metadata": {
+                    "questionText": title,
+                    "options": options
+                        .iter()
+                        .map(|o| json!({ "optionText": o }))
+                        .collect::<Vec<_>>()
+                }
+            }
+        }
+    })
+}
+
+fn build_youtube_poll_transition_url(message_id: &str) -> String {
+    format!(
+        "{}?id={}&status=closed&part=snippet",
+        YOUTUBE_POLL_TRANSITION_URL,
+        urlencode(message_id)
+    )
+}
+
+fn normalize_poll_counts(mut counts: Vec<i32>, len: usize) -> Vec<i32> {
+    counts.truncate(len);
+    counts.resize(len, 0);
+    counts
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedYoutubePoll {
+    message_id: String,
+    title: String,
+    options: Vec<String>,
+    counts: Vec<i32>,
+    status: String,
+}
+
+fn parse_youtube_poll_details(poll: &serde_json::Value, message_id: String) -> ParsedYoutubePoll {
+    let metadata = poll.get("metadata").unwrap_or(poll);
+    let title = metadata
+        .get("questionText")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut options = Vec::new();
+    let mut counts = Vec::new();
+    if let Some(arr) = metadata.get("options").and_then(|v| v.as_array()) {
+        for opt in arr {
+            let text = opt
+                .get("optionText")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let tally = opt
+                .get("tally")
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .or_else(|| v.as_i64())
+                })
+                .unwrap_or(0)
+                .clamp(0, i32::MAX as i64) as i32;
+            options.push(text);
+            counts.push(tally);
+        }
+    }
+    let raw_status = poll
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let status = match raw_status.as_str() {
+        "closed" => "closed",
+        _ => "active",
+    }
+    .to_string();
+    ParsedYoutubePoll {
+        message_id,
+        title,
+        options,
+        counts,
+        status,
+    }
+}
+
+fn parse_youtube_poll_item(item: &serde_json::Value) -> Option<ParsedYoutubePoll> {
+    let poll = item
+        .get("snippet")
+        .and_then(|s| s.get("pollDetails"))?;
+    let message_id = item
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some(parse_youtube_poll_details(poll, message_id))
+}
+
+fn parse_youtube_poll_response(
+    body: &serde_json::Value,
+    fallback_message_id: &str,
+) -> Option<ParsedYoutubePoll> {
+    let snippet = body.get("snippet")?;
+    let poll = snippet.get("pollDetails")?;
+    let message_id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_message_id)
+        .to_string();
+    Some(parse_youtube_poll_details(poll, message_id))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PollCommand {
+    revision: u64,
+    poll_id: String,
+    action: String,
+    title: String,
+    options: Vec<String>,
+    platforms: Vec<String>,
+    multiple: bool,
+}
+
+impl PollCommand {
+    fn from_json(v: &serde_json::Value) -> Self {
+        Self {
+            revision: v.get("revision").and_then(|x| x.as_u64()).unwrap_or(0),
+            poll_id: v
+                .get("poll_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            action: v
+                .get("action")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            title: v
+                .get("title")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            options: v
+                .get("options")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|o| o.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            platforms: v
+                .get("platforms")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| p.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            multiple: v.get("multiple").and_then(|x| x.as_bool()).unwrap_or(false),
+        }
+    }
+
+    fn targets_youtube(&self) -> bool {
+        self.platforms.is_empty()
+            || self
+                .platforms
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("youtube"))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActivePoll {
+    local_poll_id: String,
+    revision: u64,
+    message_id: String,
+    title: String,
+    options: Vec<String>,
+    counts: Vec<i32>,
+}
+
+#[derive(Debug, Clone)]
+struct PollReportData {
+    local_poll_id: String,
+    revision: u64,
+    ok: bool,
+    error: String,
+    status: String,
+    platform_poll_id: String,
+    title: String,
+    options: Vec<String>,
+    counts: Vec<i32>,
+}
+
+impl PollReportData {
+    fn to_json(&self) -> serde_json::Value {
+        json!({
+            "platform": "youtube",
+            "poll_id": self.local_poll_id,
+            "revision": self.revision,
+            "ok": self.ok,
+            "error": self.error,
+            "status": self.status,
+            "platform_poll_id": self.platform_poll_id,
+            "title": self.title,
+            "options": self.options,
+            "counts": self.counts,
+            "multiple": false,
+            "updated_at_ms": now_unix_millis(),
+        })
+    }
+}
+
+async fn send_poll_report(
+    write_ws: &tokio::sync::Mutex<WsWriteHalf>,
+    identity: &Arc<tokio::sync::Mutex<EngineIdentity>>,
+    report: &PollReportData,
+) {
+    let (auth, module, instance) = {
+        let id = identity.lock().await;
+        (id.auth.clone(), id.module.clone(), id.instance.clone())
+    };
+    let payload = report.to_json();
+    let container = ContainerForEngine {
+        version: 3,
+        auth_token: auth,
+        module_name: module,
+        module_instance_uuid7: instance,
+        payload: Some(EnginePayload::DatabaseQuery(DatabaseQuery {
+            query_id: "platform_poll_report".to_string(),
+            sql: payload.to_string(),
+            params: vec![],
+        })),
+    };
+    let mut buf = Vec::new();
+    if container.encode(&mut buf).is_ok() {
+        let mut w = write_ws.lock().await;
+        let _ = w.send(WsMessage::Binary(buf)).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_youtube_poll_command(
+    oauth: &OAuthManager,
+    client: &reqwest::Client,
+    live_chat: &Arc<Mutex<Option<String>>>,
+    active_poll: &Arc<Mutex<Option<ActivePoll>>>,
+    command: &PollCommand,
+    write_ws: &tokio::sync::Mutex<WsWriteHalf>,
+    identity: &Arc<tokio::sync::Mutex<EngineIdentity>>,
+) {
+    if !command.targets_youtube() {
+        return;
+    }
+    match command.action.as_str() {
+        "create" => {
+            let chat_id = live_chat.lock().unwrap().clone();
+            let Some(chat_id) = chat_id else {
+                send_poll_report(
+                    write_ws,
+                    identity,
+                    &PollReportData {
+                        local_poll_id: command.poll_id.clone(),
+                        revision: command.revision,
+                        ok: false,
+                        error: "no active YouTube live chat".to_string(),
+                        status: "error".to_string(),
+                        platform_poll_id: String::new(),
+                        title: command.title.clone(),
+                        options: command.options.clone(),
+                        counts: vec![],
+                    },
+                )
+                .await;
+                return;
+            };
+            let prepared = match prepare_youtube_poll(&command.title, &command.options) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_poll_report(
+                        write_ws,
+                        identity,
+                        &PollReportData {
+                            local_poll_id: command.poll_id.clone(),
+                            revision: command.revision,
+                            ok: false,
+                            error: e,
+                            status: "error".to_string(),
+                            platform_poll_id: String::new(),
+                            title: command.title.clone(),
+                            options: command.options.clone(),
+                            counts: vec![],
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let access = match oauth.ensure_access_token(client).await {
+                Ok(t) => t,
+                Err(e) => {
+                    send_poll_report(
+                        write_ws,
+                        identity,
+                        &PollReportData {
+                            local_poll_id: command.poll_id.clone(),
+                            revision: command.revision,
+                            ok: false,
+                            error: e,
+                            status: "error".to_string(),
+                            platform_poll_id: String::new(),
+                            title: prepared.title.clone(),
+                            options: prepared.options.clone(),
+                            counts: vec![],
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let body = build_youtube_poll_create_body(&chat_id, &prepared.title, &prepared.options);
+            let resp = client
+                .post("https://www.googleapis.com/youtube/v3/liveChat/messages?part=snippet")
+                .bearer_auth(&access)
+                .json(&body)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await;
+            let response = match resp {
+                Ok(r) => {
+                    let status = r.status();
+                    let parsed = r.json::<serde_json::Value>().await;
+                    match parsed {
+                        Ok(v) if status.is_success() => Ok(v),
+                        Ok(v) => Err(format!("YouTube API {}: {}", status, v)),
+                        Err(e) => Err(format!(
+                            "YouTube API {}: parse failed: {}",
+                            status, e
+                        )),
+                    }
+                }
+                Err(e) => Err(format!("YouTube poll create request failed: {}", e)),
+            };
+            match response {
+                Ok(v) => {
+                    let message_id = v
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if message_id.is_empty() {
+                        send_poll_report(
+                            write_ws,
+                            identity,
+                            &PollReportData {
+                                local_poll_id: command.poll_id.clone(),
+                                revision: command.revision,
+                                ok: false,
+                                error: "YouTube API returned no poll message id".to_string(),
+                                status: "error".to_string(),
+                                platform_poll_id: String::new(),
+                                title: prepared.title.clone(),
+                                options: prepared.options.clone(),
+                                counts: vec![],
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    let parsed = parse_youtube_poll_response(&v, &message_id);
+                    let title_out = parsed
+                        .as_ref()
+                        .map(|p| p.title.clone())
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| prepared.title.clone());
+                    let options_out = parsed
+                        .as_ref()
+                        .map(|p| p.options.clone())
+                        .filter(|o| !o.is_empty())
+                        .unwrap_or_else(|| prepared.options.clone());
+                    let counts_out = parsed
+                        .as_ref()
+                        .map(|p| p.counts.clone())
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or_else(|| vec![0; options_out.len()]);
+                    let counts_out = normalize_poll_counts(counts_out, options_out.len());
+                    *active_poll.lock().unwrap() = Some(ActivePoll {
+                        local_poll_id: command.poll_id.clone(),
+                        revision: command.revision,
+                        message_id: message_id.clone(),
+                        title: title_out.clone(),
+                        options: options_out.clone(),
+                        counts: counts_out.clone(),
+                    });
+                    send_poll_report(
+                        write_ws,
+                        identity,
+                        &PollReportData {
+                            local_poll_id: command.poll_id.clone(),
+                            revision: command.revision,
+                            ok: true,
+                            error: String::new(),
+                            status: "active".to_string(),
+                            platform_poll_id: message_id,
+                            title: title_out,
+                            options: options_out,
+                            counts: counts_out,
+                        },
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    send_poll_report(
+                        write_ws,
+                        identity,
+                        &PollReportData {
+                            local_poll_id: command.poll_id.clone(),
+                            revision: command.revision,
+                            ok: false,
+                            error: e,
+                            status: "error".to_string(),
+                            platform_poll_id: String::new(),
+                            title: prepared.title.clone(),
+                            options: prepared.options.clone(),
+                            counts: vec![],
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        "end" | "delete" => {
+            let matching = {
+                let guard = active_poll.lock().unwrap();
+                guard
+                    .as_ref()
+                    .filter(|a| command.poll_id.is_empty() || a.local_poll_id == command.poll_id)
+                    .cloned()
+            };
+            let Some(active) = matching else {
+                return;
+            };
+            let is_delete = command.action == "delete";
+            let access = match oauth.ensure_access_token(client).await {
+                Ok(t) => t,
+                Err(e) => {
+                    send_poll_report(
+                        write_ws,
+                        identity,
+                        &PollReportData {
+                            local_poll_id: active.local_poll_id.clone(),
+                            revision: command.revision,
+                            ok: false,
+                            error: e,
+                            status: "error".to_string(),
+                            platform_poll_id: active.message_id.clone(),
+                            title: active.title.clone(),
+                            options: active.options.clone(),
+                            counts: normalize_poll_counts(
+                                active.counts.clone(),
+                                active.options.len(),
+                            ),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let url = build_youtube_poll_transition_url(&active.message_id);
+            let resp = client
+                .post(&url)
+                .bearer_auth(&access)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await;
+            let response = match resp {
+                Ok(r) => {
+                    let status = r.status();
+                    let parsed = r.json::<serde_json::Value>().await;
+                    match parsed {
+                        Ok(v) if status.is_success() => Ok(v),
+                        Ok(v) => Err(format!("YouTube API {}: {}", status, v)),
+                        Err(e) => Err(format!(
+                            "YouTube API {}: parse failed: {}",
+                            status, e
+                        )),
+                    }
+                }
+                Err(e) => Err(format!("YouTube poll transition request failed: {}", e)),
+            };
+            match response {
+                Ok(v) => {
+                    let parsed = parse_youtube_poll_response(&v, &active.message_id);
+                    let title_out = parsed
+                        .as_ref()
+                        .map(|p| p.title.clone())
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| active.title.clone());
+                    let options_out = parsed
+                        .as_ref()
+                        .map(|p| p.options.clone())
+                        .filter(|o| !o.is_empty())
+                        .unwrap_or_else(|| active.options.clone());
+                    let counts_out = parsed
+                        .as_ref()
+                        .map(|p| p.counts.clone())
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or_else(|| active.counts.clone());
+                    let counts_out = normalize_poll_counts(counts_out, options_out.len());
+                    send_poll_report(
+                        write_ws,
+                        identity,
+                        &PollReportData {
+                            local_poll_id: active.local_poll_id.clone(),
+                            revision: command.revision,
+                            ok: true,
+                            error: String::new(),
+                            status: if is_delete { "deleted" } else { "closed" }.to_string(),
+                            platform_poll_id: active.message_id.clone(),
+                            title: title_out,
+                            options: options_out,
+                            counts: counts_out,
+                        },
+                    )
+                    .await;
+                    *active_poll.lock().unwrap() = None;
+                }
+                Err(e) => {
+                    send_poll_report(
+                        write_ws,
+                        identity,
+                        &PollReportData {
+                            local_poll_id: active.local_poll_id.clone(),
+                            revision: command.revision,
+                            ok: false,
+                            error: e,
+                            status: "error".to_string(),
+                            platform_poll_id: active.message_id.clone(),
+                            title: active.title.clone(),
+                            options: active.options.clone(),
+                            counts: normalize_poll_counts(
+                                active.counts.clone(),
+                                active.options.len(),
+                            ),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn poll_event_matches_active(parsed: &ParsedYoutubePoll, active: &ActivePoll) -> bool {
+    if !parsed.message_id.is_empty() && parsed.message_id == active.message_id {
+        return true;
+    }
+    !parsed.title.is_empty()
+        && parsed.title == active.title
+        && (parsed.options.is_empty() || parsed.options == active.options)
+}
+
+async fn handle_poll_event_from_chat(
+    write_ws: &tokio::sync::Mutex<WsWriteHalf>,
+    identity: &Arc<tokio::sync::Mutex<EngineIdentity>>,
+    active_poll: &Arc<Mutex<Option<ActivePoll>>>,
+    parsed: ParsedYoutubePoll,
+) {
+    let active = active_poll.lock().unwrap().clone();
+    let Some(mut active) = active else {
+        return;
+    };
+    if !poll_event_matches_active(&parsed, &active) {
+        return;
+    }
+    let title_out = if parsed.title.is_empty() {
+        active.title.clone()
+    } else {
+        parsed.title.clone()
+    };
+    let options_out = if parsed.options.is_empty() {
+        active.options.clone()
+    } else {
+        parsed.options.clone()
+    };
+    let counts_out = if parsed.counts.is_empty() {
+        vec![0; options_out.len()]
+    } else {
+        normalize_poll_counts(parsed.counts.clone(), options_out.len())
+    };
+    let status = parsed.status.clone();
+    let platform_poll_id = if parsed.message_id.is_empty() {
+        active.message_id.clone()
+    } else {
+        parsed.message_id.clone()
+    };
+    active.title = title_out.clone();
+    active.options = options_out.clone();
+    active.counts = counts_out.clone();
+    if !platform_poll_id.is_empty() {
+        active.message_id = platform_poll_id.clone();
+    }
+    let is_active = status != "closed";
+    {
+        let mut guard = active_poll.lock().unwrap();
+        if is_active {
+            *guard = Some(active.clone());
+        } else {
+            *guard = None;
+        }
+    }
+    send_poll_report(
+        write_ws,
+        identity,
+        &PollReportData {
+            local_poll_id: active.local_poll_id.clone(),
+            revision: active.revision,
+            ok: true,
+            error: String::new(),
+            status,
+            platform_poll_id,
+            title: title_out,
+            options: options_out,
+            counts: counts_out,
+        },
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn youtube_poll_task(
+    oauth: OAuthManager,
+    client: reqwest::Client,
+    live_chat: Arc<Mutex<Option<String>>>,
+    active_poll: Arc<Mutex<Option<ActivePoll>>>,
+    control_interval_secs: u32,
+    status_interval_secs: u32,
+    write_ws: Arc<tokio::sync::Mutex<WsWriteHalf>>,
+    identity: Arc<tokio::sync::Mutex<EngineIdentity>>,
+    mut control_rx: mpsc::Receiver<serde_json::Value>,
+) {
+    let mut last_revision = 0u64;
+    let control_interval = Duration::from_secs(control_interval_secs.max(1) as u64);
+    let status_interval = Duration::from_secs(status_interval_secs.max(1) as u64);
+    let mut last_status_report: Option<tokio::time::Instant> = None;
+
+    loop {
+        tokio::time::sleep(control_interval).await;
+        let (auth, module, instance) = {
+            let id = identity.lock().await;
+            (id.auth.clone(), id.module.clone(), id.instance.clone())
+        };
+        let query = ContainerForEngine {
+            version: 3,
+            auth_token: auth,
+            module_name: module,
+            module_instance_uuid7: instance,
+            payload: Some(EnginePayload::DatabaseQuery(DatabaseQuery {
+                query_id: "platform_poll_control".to_string(),
+                sql: "{}".to_string(),
+                params: vec![],
+            })),
+        };
+        let mut qbuf = Vec::new();
+        if query.encode(&mut qbuf).is_ok() {
+            let mut w = write_ws.lock().await;
+            let _ = w.send(WsMessage::Binary(qbuf)).await;
+        }
+        let command =
+            match tokio::time::timeout(Duration::from_secs(10), control_rx.recv()).await {
+                Ok(Some(v)) => Some(v),
+                _ => None,
+            };
+        if let Some(value) = command {
+            let command = PollCommand::from_json(&value);
+            if command.revision != 0 && command.revision != last_revision {
+                last_revision = command.revision;
+                handle_youtube_poll_command(
+                    &oauth,
+                    &client,
+                    &live_chat,
+                    &active_poll,
+                    &command,
+                    &write_ws,
+                    &identity,
+                )
+                .await;
+            }
+        }
+        let active = active_poll.lock().unwrap().clone();
+        if let Some(active) = active {
+            let due = last_status_report
+                .map(|t| t.elapsed() >= status_interval)
+                .unwrap_or(true);
+            if due {
+                last_status_report = Some(tokio::time::Instant::now());
+                send_poll_report(
+                    &write_ws,
+                    &identity,
+                    &PollReportData {
+                        local_poll_id: active.local_poll_id,
+                        revision: active.revision,
+                        ok: true,
+                        error: String::new(),
+                        status: "active".to_string(),
+                        platform_poll_id: active.message_id,
+                        title: active.title,
+                        options: active.options.clone(),
+                        counts: normalize_poll_counts(active.counts, active.options.len()),
+                    },
+                )
+                .await;
+            }
+        } else {
+            last_status_report = None;
+        }
     }
 }
 
@@ -2339,6 +3766,23 @@ fn stream_start_message(video_id: &str, started_at: &str, title: &str) -> String
     )
 }
 
+/// Exact engine-event message emitted when the monitored stream ends.
+fn stream_end_message(video_id: &str, ended_at: &str) -> String {
+    format!(
+        "[stream-end] youtube: video '{}' went offline at {}",
+        video_id, ended_at
+    )
+}
+
+/// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
+fn now_utc_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_utc_iso(secs)
+}
+
 /// Atomically claim the once-per-session stream-start event. Returns `true`
 /// for exactly one caller (the first to observe the stream live); every later
 /// caller gets `false` and must stay silent.
@@ -2396,6 +3840,17 @@ async fn send_stream_start_log(
             error!("Failed to send to engine: {}", e);
         }
     }
+}
+
+/// Emit the `[stream-end]` boundary log once per monitored stream.
+async fn emit_stream_end_log(
+    write_ws: &tokio::sync::Mutex<WsWriteHalf>,
+    identity: &Arc<tokio::sync::Mutex<EngineIdentity>>,
+    video_id: &str,
+) {
+    let log = stream_end_message(video_id, &now_utc_iso());
+    info!("{}", log);
+    send_stream_start_log(write_ws, identity, &log).await;
 }
 
 /// A donation (Super Chat / Super Sticker / membership / gift) parsed out of a
@@ -2667,21 +4122,30 @@ async fn monitor_stream_chat(
     video_id: &str,
     keys: &ApiKeyManager,
     live_chat: &Arc<Mutex<Option<String>>>,
+    active_poll: &Arc<Mutex<Option<ActivePoll>>>,
+    author_ids: &YoutubeAuthorMap,
+    recent_messages: &YoutubeRecentMessages,
     tuning: &Tuning,
     prompt_rx: &mut mpsc::UnboundedReceiver<PromptResponse>,
     auth_token: &str,
     module_name: &str,
     instance_uuid: &str,
+    mut go_live_rx: tokio::sync::watch::Receiver<u64>,
 ) {
     let mut attempt = 0u32;
     // Fires the stream-start event exactly once per monitored session: the
     // first poll to observe the stream live claims it atomically; every later
     // poll is a no-op.
     let stream_start_fired = AtomicBool::new(false);
+    let stream_end_fired = AtomicBool::new(false);
     // Whether the "all API keys exhausted" acknowledgment prompt has been shown
     // this session. Shown once so the operator isn't spammed every backoff.
     let mut notified_exhausted = false;
     let chat_id = 'found_chat: loop {
+        if take_go_live_change(&mut go_live_rx) {
+            info!("Go live requested — aborting chat monitoring to re-select the stream.");
+            return;
+        }
         attempt += 1;
         if attempt > tuning.chat_open_max_attempts {
             info!("Live chat failed to open after extended monitoring. Returning to stream discovery...");
@@ -2697,128 +4161,137 @@ async fn monitor_stream_chat(
             video_id, api_key
         );
 
-        match client.get(&video_url).send().await {
-            Ok(res) => {
-                if let Ok(json) = res.json::<serde_json::Value>().await {
-                    if ApiKeyManager::is_key_error(&json) {
-                        // The current key is exhausted: rotate to the next one so
-                        // a healthy key can resolve the stream's activeLiveChatId.
-                        // Without this the adapter sticks on the first (exhausted)
-                        // key forever and can never enter live-chat monitoring.
+        if let Ok(res) = client.get(&video_url).send().await {
+            if let Ok(json) = res.json::<serde_json::Value>().await {
+                if ApiKeyManager::is_key_error(&json) {
+                    // The current key is exhausted: rotate to the next one so
+                    // a healthy key can resolve the stream's activeLiveChatId.
+                    // Without this the adapter sticks on the first (exhausted)
+                    // key forever and can never enter live-chat monitoring.
+                    if attempt == 1 {
+                        warn!("Data API quota exceeded for video status — rotating to the next key.");
+                    }
+                    keys.rotate_to_next();
+                } else {
+                    if let Some(err) = json.get("error") {
                         if attempt == 1 {
-                            warn!("Data API quota exceeded for video status — rotating to the next key.");
+                            warn!(
+                                "Data API unavailable for video status: {:?}",
+                                err.get("message")
+                                    .and_then(|m| m.as_str())
+                                    .unwrap_or("unknown")
+                            );
                         }
-                        keys.rotate_to_next();
-                    } else {
-                        if let Some(err) = json.get("error") {
-                            if attempt == 1 {
-                                warn!(
-                                    "Data API unavailable for video status: {:?}",
-                                    err.get("message")
-                                        .and_then(|m| m.as_str())
-                                        .unwrap_or("unknown")
-                                );
-                            }
-                        }
-                        if let Some(items) = json.get("items").and_then(|i| i.as_array()) {
-                            if let Some(item) = items.first() {
-                                if let Some(status) = item
-                                    .get("status")
-                                    .and_then(|s| s.get("uploadStatus"))
-                                    .and_then(|u| u.as_str())
+                    }
+                    if let Some(items) = json.get("items").and_then(|i| i.as_array()) {
+                        if let Some(item) = items.first() {
+                            if let Some(status) = item
+                                .get("status")
+                                .and_then(|s| s.get("uploadStatus"))
+                                .and_then(|u| u.as_str())
+                            {
+                                if status == "processed"
+                                    || status == "deleted"
+                                    || status == "rejected"
                                 {
-                                    if status == "processed"
-                                        || status == "deleted"
-                                        || status == "rejected"
+                                    info!("Stream has ended.");
+                                    if stream_start_fired.load(Ordering::SeqCst)
+                                        && claim_stream_start(&stream_end_fired)
                                     {
-                                        info!("Stream has ended.");
-                                        return;
+                                        emit_stream_end_log(write_ws, identity, video_id)
+                                            .await;
                                     }
+                                    return;
                                 }
-                                if let Some(details) = item.get("liveStreamingDetails") {
-                                    if let Some(id) =
-                                        details.get("activeLiveChatId").and_then(|c| c.as_str())
-                                    {
-                                        *live_chat.lock().unwrap() = Some(id.to_string());
-                                        // Push the current viewer count to the engine
-                                        // so other modules can read it via the
-                                        // channel_viewers query.
-                                        let viewers = details
-                                            .get("concurrentViewers")
-                                            .and_then(|v| v.as_str())
-                                            .and_then(|s| s.parse::<i32>().ok())
-                                            .unwrap_or(0);
-                                        let title = item
-                                            .get("snippet")
-                                            .and_then(|s| s.get("title"))
-                                            .and_then(|t| t.as_str())
-                                            .unwrap_or("");
-                                        push_channel_stats(
-                                            write_ws, identity, "youtube", video_id, viewers, true,
-                                            title,
-                                        )
-                                        .await;
-                                        // Stream went live: emit the start event once,
-                                        // carrying YouTube's actualStartTime verbatim.
-                                        if claim_stream_start(&stream_start_fired) {
-                                            let started_at = details
-                                                .get("actualStartTime")
-                                                .and_then(|t| t.as_str())
-                                                .unwrap_or("unknown");
-                                            let title = item
-                                                .get("snippet")
-                                                .and_then(|s| s.get("title"))
-                                                .and_then(|t| t.as_str())
-                                                .unwrap_or("Untitled Stream");
-                                            let log =
-                                                stream_start_message(video_id, started_at, title);
-                                            info!("{}", log);
-                                            send_stream_start_log(write_ws, identity, &log).await;
-                                        }
-                                        break 'found_chat id.to_string();
-                                    }
-                                    if details.get("actualEndTime").is_some() {
-                                        info!("Stream has concluded.");
-                                        return;
-                                    }
-                                }
-                                // No chat id yet: a scheduled stream is not
-                                // broadcasting. Surface the wait state once (the
-                                // keyed Data API is the only liveness source) and
-                                // keep polling until it goes live.
-                                let broadcast = item
-                                    .get("snippet")
-                                    .and_then(|s| s.get("liveBroadcastContent"))
-                                    .and_then(|b| b.as_str())
-                                    .unwrap_or("");
-                                if broadcast == "upcoming" && attempt % 6 == 1 {
+                            }
+                            if let Some(details) = item.get("liveStreamingDetails") {
+                                if let Some(id) =
+                                    details.get("activeLiveChatId").and_then(|c| c.as_str())
+                                {
+                                    *live_chat.lock().unwrap() = Some(id.to_string());
+                                    // Push the current viewer count to the engine
+                                    // so other modules can read it via the
+                                    // channel_viewers query.
+                                    let viewers = details
+                                        .get("concurrentViewers")
+                                        .and_then(|v| v.as_str())
+                                        .and_then(|s| s.parse::<i32>().ok())
+                                        .unwrap_or(0);
                                     let title = item
                                         .get("snippet")
                                         .and_then(|s| s.get("title"))
                                         .and_then(|t| t.as_str())
-                                        .unwrap_or("Untitled Stream");
-                                    info!(
-                                        "Stream '{}' is upcoming. Waiting for it to go live...",
-                                        title
-                                    );
-                                    if attempt == 1 {
-                                        send_stream_start_log(
-                                            write_ws,
-                                            identity,
-                                            &format!(
-                                                "[youtube] monitoring scheduled stream '{}' ({}) — chat will appear when it goes live",
-                                                title, video_id
-                                            ),
-                                        )
-                                        .await;
+                                        .unwrap_or("");
+                                    push_channel_stats(
+                                        write_ws, identity, "youtube", video_id, viewers, true,
+                                        title,
+                                    )
+                                    .await;
+                                    // Stream went live: emit the start event once,
+                                    // carrying YouTube's actualStartTime verbatim.
+                                    if claim_stream_start(&stream_start_fired) {
+                                        let started_at = details
+                                            .get("actualStartTime")
+                                            .and_then(|t| t.as_str())
+                                            .unwrap_or("unknown");
+                                        let title = item
+                                            .get("snippet")
+                                            .and_then(|s| s.get("title"))
+                                            .and_then(|t| t.as_str())
+                                            .unwrap_or("Untitled Stream");
+                                        let log =
+                                            stream_start_message(video_id, started_at, title);
+                                        info!("{}", log);
+                                        send_stream_start_log(write_ws, identity, &log).await;
                                     }
+                                    break 'found_chat id.to_string();
+                                }
+                                if details.get("actualEndTime").is_some() {
+                                    info!("Stream has concluded.");
+                                    if stream_start_fired.load(Ordering::SeqCst)
+                                        && claim_stream_start(&stream_end_fired)
+                                    {
+                                        emit_stream_end_log(write_ws, identity, video_id)
+                                            .await;
+                                    }
+                                    return;
+                                }
+                            }
+                            // No chat id yet: a scheduled stream is not
+                            // broadcasting. Surface the wait state once (the
+                            // keyed Data API is the only liveness source) and
+                            // keep polling until it goes live.
+                            let broadcast = item
+                                .get("snippet")
+                                .and_then(|s| s.get("liveBroadcastContent"))
+                                .and_then(|b| b.as_str())
+                                .unwrap_or("");
+                            if broadcast == "upcoming" && attempt % 6 == 1 {
+                                let title = item
+                                    .get("snippet")
+                                    .and_then(|s| s.get("title"))
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or("Untitled Stream");
+                                info!(
+                                    "Stream '{}' is upcoming. Waiting for it to go live...",
+                                    title
+                                );
+                                if attempt == 1 {
+                                    send_stream_start_log(
+                                        write_ws,
+                                        identity,
+                                        &format!(
+                                            "[youtube] monitoring scheduled stream '{}' ({}) — chat will appear when it goes live",
+                                            title, video_id
+                                        ),
+                                    )
+                                    .await;
                                 }
                             }
                         }
                     }
                 }
             }
-            Err(_) => {}
         }
 
         // Exponential-ish backoff: a short delay for the first few attempts,
@@ -2828,7 +4301,15 @@ async fn monitor_stream_chat(
         } else {
             tuning.chat_open_backoff_later_secs
         };
-        tokio::time::sleep(tokio::time::Duration::from_secs(delay as u64)).await;
+        if sleep_or_go_live(
+            &mut go_live_rx,
+            tokio::time::Duration::from_secs(delay as u64),
+        )
+        .await
+        {
+            info!("Go live requested — aborting chat monitoring to re-select the stream.");
+            return;
+        }
     };
 
     poll_keyed_chat(
@@ -2837,6 +4318,9 @@ async fn monitor_stream_chat(
         client,
         keys,
         live_chat,
+        active_poll,
+        author_ids,
+        recent_messages,
         tuning,
         prompt_rx,
         auth_token,
@@ -2844,8 +4328,12 @@ async fn monitor_stream_chat(
         instance_uuid,
         &mut notified_exhausted,
         chat_id,
+        go_live_rx,
     )
     .await;
+    if stream_start_fired.load(Ordering::SeqCst) && claim_stream_start(&stream_end_fired) {
+        emit_stream_end_log(write_ws, identity, video_id).await;
+    }
 }
 
 /// Live-chat poll interval bounds (ms). The Data API's `pollingIntervalMillis`
@@ -2893,6 +4381,9 @@ async fn poll_keyed_chat(
     client: &reqwest::Client,
     keys: &ApiKeyManager,
     live_chat: &Arc<Mutex<Option<String>>>,
+    active_poll: &Arc<Mutex<Option<ActivePoll>>>,
+    author_ids: &YoutubeAuthorMap,
+    recent_messages: &YoutubeRecentMessages,
     tuning: &Tuning,
     prompt_rx: &mut mpsc::UnboundedReceiver<PromptResponse>,
     auth_token: &str,
@@ -2900,6 +4391,7 @@ async fn poll_keyed_chat(
     instance_uuid: &str,
     notified_exhausted: &mut bool,
     chat_id: String,
+    mut go_live_rx: tokio::sync::watch::Receiver<u64>,
 ) {
     info!(
         "Connected to live chat ID: {}. Polling messages...",
@@ -2926,6 +4418,10 @@ async fn poll_keyed_chat(
     let mut interval_logged = false;
 
     loop {
+        if take_go_live_change(&mut go_live_rx) {
+            info!("Go live requested — aborting chat monitoring to re-select the stream.");
+            return;
+        }
         let api_key = keys.current_key();
         let mut chat_url = format!(
             "https://www.googleapis.com/youtube/v3/liveChat/messages?liveChatId={}&part=snippet,authorDetails&key={}",
@@ -2998,17 +4494,25 @@ async fn poll_keyed_chat(
                                     .min(tuning.quota_backoff_secs as u64 * 1000);
                                 std::time::Duration::from_millis(backoff_ms)
                             };
-                            tokio::time::sleep(delay).await;
+                            if sleep_or_go_live(&mut go_live_rx, delay).await {
+                                info!("Go live requested — aborting chat monitoring to re-select the stream.");
+                                return;
+                            }
                         } else {
                             // Invalid/disabled/blocked key (not quota): rotate and
                             // retry shortly without counting toward the quota backoff.
                             quota_failures = 0;
                             warn!("YouTube API key is invalid or disabled while polling live chat — rotating API key...");
                             keys.rotate_to_next();
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                tuning.poll_retry_delay_ms as u64,
-                            ))
-                            .await;
+                            if sleep_or_go_live(
+                                &mut go_live_rx,
+                                std::time::Duration::from_millis(tuning.poll_retry_delay_ms as u64),
+                            )
+                            .await
+                            {
+                                info!("Go live requested — aborting chat monitoring to re-select the stream.");
+                                return;
+                            }
                         }
                         continue;
                     }
@@ -3031,7 +4535,7 @@ async fn poll_keyed_chat(
                             .get("error")
                             .and_then(|e| e.get("errors"))
                             .and_then(|e| e.as_array())
-                            .map_or(false, |errors| {
+                            .is_some_and(|errors| {
                                 errors.iter().any(|err| {
                                     let reason =
                                         err.get("reason").and_then(|r| r.as_str()).unwrap_or("");
@@ -3043,10 +4547,15 @@ async fn poll_keyed_chat(
                             info!("Live chat closed (Stream ended).");
                             break;
                         } else {
-                            tokio::time::sleep(tokio::time::Duration::from_secs(
-                                tuning.chat_poll_retry_secs as u64,
-                            ))
-                            .await;
+                            if sleep_or_go_live(
+                                &mut go_live_rx,
+                                tokio::time::Duration::from_secs(tuning.chat_poll_retry_secs as u64),
+                            )
+                            .await
+                            {
+                                info!("Go live requested — aborting chat monitoring to re-select the stream.");
+                                return;
+                            }
                             continue;
                         }
                     }
@@ -3078,6 +4587,18 @@ async fn poll_keyed_chat(
 
                     if let Some(items) = json.get("items").and_then(|i| i.as_array()) {
                         for item in items {
+                            // Poll events carry live tallies/status and must be
+                            // processed on every poll, even when the message id
+                            // was already seen (the same pollEvent id updates).
+                            if let Some(parsed) = parse_youtube_poll_item(item) {
+                                handle_poll_event_from_chat(
+                                    write_ws,
+                                    identity,
+                                    active_poll,
+                                    parsed,
+                                )
+                                .await;
+                            }
                             // Skip messages already ingested (a timed-out poll
                             // retried with the same page token).
                             if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
@@ -3096,6 +4617,39 @@ async fn poll_keyed_chat(
                                 .and_then(|a| a.get("displayName"))
                                 .and_then(|d| d.as_str())
                                 .unwrap_or("Unknown");
+
+                            let author_channel_id = item
+                                .get("authorDetails")
+                                .and_then(|a| a.get("channelId"))
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("");
+                            if !author_channel_id.is_empty() {
+                                {
+                                    let mut map = author_ids.lock().unwrap();
+                                    remember_youtube_author(&mut map, author, author_channel_id);
+                                }
+                                if let Some(message_id) = item.get("id").and_then(|i| i.as_str()) {
+                                    let mut map = recent_messages.lock().unwrap();
+                                    remember_youtube_message(
+                                        &mut map,
+                                        author_channel_id,
+                                        message_id,
+                                    );
+                                }
+                            }
+
+                            let author_avatar = item
+                                .get("authorDetails")
+                                .and_then(|a| a.get("profileImageUrl"))
+                                .and_then(|u| u.as_str())
+                                .map(|u| {
+                                    if let Some(rest) = u.strip_prefix("//") {
+                                        format!("https://{rest}")
+                                    } else {
+                                        u.to_string()
+                                    }
+                                })
+                                .unwrap_or_default();
 
                             let snippet = item.get("snippet");
                             let msg = snippet
@@ -3135,7 +4689,22 @@ async fn poll_keyed_chat(
                                             .unwrap()
                                             .clone()
                                             .unwrap_or_default(),
-                                        user_data: None,
+                                        user_data: {
+                                            let mut platform_ids = std::collections::HashMap::new();
+                                            if !author_channel_id.is_empty() {
+                                                platform_ids.insert("youtube".to_string(), author_channel_id.to_string());
+                                            }
+                                            if author_avatar.is_empty() && platform_ids.is_empty() {
+                                                None
+                                            } else {
+                                                Some(cockatiel_client::proto::UserData {
+                                                    username: author.to_string(),
+                                                    avatar_url: author_avatar.clone(),
+                                                    platform_ids,
+                                                    ..Default::default()
+                                                })
+                                            }
+                                        },
                                     }),
                                 };
                                 let (auth, module, instance) = {
@@ -3152,7 +4721,7 @@ async fn poll_keyed_chat(
                                 let mut buf = Vec::new();
                                 if container.encode(&mut buf).is_ok() {
                                     let mut w = write_ws.lock().await;
-                                    if let Err(e) = w.send(WsMessage::Binary(buf.into())).await {
+                                    if let Err(e) = w.send(WsMessage::Binary(buf)).await {
                                         error!("Failed to send to engine: {}", e);
                                     }
                                 }
@@ -3165,7 +4734,15 @@ async fn poll_keyed_chat(
                     // (e.g. after a timeout) must not re-forward it.
                     last_processed_token = requested_token;
 
-                    tokio::time::sleep(tokio::time::Duration::from_millis(interval)).await;
+                    if sleep_or_go_live(
+                        &mut go_live_rx,
+                        tokio::time::Duration::from_millis(interval),
+                    )
+                    .await
+                    {
+                        info!("Go live requested — aborting chat monitoring to re-select the stream.");
+                        return;
+                    }
                 } else {
                     if status == reqwest::StatusCode::FORBIDDEN
                         || status == reqwest::StatusCode::NOT_FOUND
@@ -3173,18 +4750,28 @@ async fn poll_keyed_chat(
                         info!("Live chat closed (Stream ended / Unparseable response).");
                         break;
                     }
-                    tokio::time::sleep(tokio::time::Duration::from_secs(
-                        tuning.chat_poll_retry_secs as u64,
-                    ))
-                    .await;
+                    if sleep_or_go_live(
+                        &mut go_live_rx,
+                        tokio::time::Duration::from_secs(tuning.chat_poll_retry_secs as u64),
+                    )
+                    .await
+                    {
+                        info!("Go live requested — aborting chat monitoring to re-select the stream.");
+                        return;
+                    }
                 }
             }
             Err(e) => {
                 error!("Error polling chat: {}. Retrying...", e);
-                tokio::time::sleep(tokio::time::Duration::from_secs(
-                    tuning.chat_poll_retry_secs as u64,
-                ))
-                .await;
+                if sleep_or_go_live(
+                    &mut go_live_rx,
+                    tokio::time::Duration::from_secs(tuning.chat_poll_retry_secs as u64),
+                )
+                .await
+                {
+                    info!("Go live requested — aborting chat monitoring to re-select the stream.");
+                    return;
+                }
             }
         }
     }
@@ -3292,6 +4879,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The live chat id currently being monitored (shared with the send task).
     let live_chat: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // The active native YouTube poll, shared between the poll-control task and
+    // the chat read loop (which extracts poll tallies from liveChatMessages).
+    let active_poll: Arc<Mutex<Option<ActivePoll>>> = Arc::new(Mutex::new(None));
+    // Handle -> channelId and per-channel recent message id maps, populated by
+    // the live-chat poll loop so native mod_execute can resolve targets.
+    let youtube_author_ids: YoutubeAuthorMap = Arc::new(Mutex::new(HashMap::new()));
+    let youtube_recent_messages: YoutubeRecentMessages = Arc::new(Mutex::new(HashMap::new()));
+    let youtube_ban_ids: YoutubeBanMap = Arc::new(Mutex::new(HashMap::new()));
 
     // NOTE: the OAuth browser capture (which can block for up to
     // `oauth_capture_timeout_secs`) runs BELOW, after the engine read loop has
@@ -3303,15 +4898,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // refresh + liveChat POST) and a single worker task posts to the live chat.
     // Capacity — a send flood is dropped with a warning rather than spawning
     // unbounded tasks.
-    let (send_tx, mut send_rx) = mpsc::channel::<String>(tuning.outbound_queue_cap);
+    // Queue payload: a normal chat send or a shutdown drain marker. The drain
+    // marker is never posted to chat; with the single worker it is dequeued
+    // only after all earlier queued sends have completed.
+    enum YoutubeSendMsg {
+        Send(String),
+        Drain(tokio::sync::oneshot::Sender<()>),
+    }
+    let (send_tx, mut send_rx) = mpsc::channel::<YoutubeSendMsg>(tuning.outbound_queue_cap);
     let oauth_worker = oauth.clone();
     let client_worker = client.clone();
     let live_chat_worker = Arc::clone(&live_chat);
     tokio::spawn(async move {
         while let Some(msg) = send_rx.recv().await {
-            match send_to_youtube(&oauth_worker, &client_worker, &live_chat_worker, &msg).await {
-                Ok(()) => info!("Sent to YouTube live chat: {}", msg),
-                Err(e) => error!("SendToPlatforms failed: {}", e),
+            match msg {
+                YoutubeSendMsg::Drain(ack) => {
+                    let _ = ack.send(());
+                }
+                YoutubeSendMsg::Send(msg) => {
+                    match send_to_youtube(&oauth_worker, &client_worker, &live_chat_worker, &msg)
+                        .await
+                    {
+                        Ok(()) => info!("Sent to YouTube live chat: {}", msg),
+                        Err(e) => error!("SendToPlatforms failed: {}", e),
+                    }
+                }
             }
         }
     });
@@ -3324,6 +4935,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // reports the result back.
     let current_video: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (schedule_tx, mut schedule_rx) = mpsc::channel::<serde_json::Value>(8);
+    let (poll_control_tx, poll_control_rx) = mpsc::channel::<serde_json::Value>(8);
+    let (live_tx, mut live_rx) = mpsc::channel::<serde_json::Value>(8);
+    let (go_live_tx, mut go_live_rx) = tokio::sync::watch::channel(0u64);
 
     // Channel carrying PromptResponses from the engine to the stream loop,
     // so `prompt_for_input` can await the operator's typed answer.
@@ -3332,6 +4946,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let write_task = write_ws_cockatiel.clone();
     let identity_task = identity.clone();
     let tuning_task = tuning.clone();
+    let oauth_mod_task = oauth.clone();
+    let client_mod_task = client.clone();
+    let live_chat_mod_task = Arc::clone(&live_chat);
+    let author_ids_mod_task = Arc::clone(&youtube_author_ids);
+    let recent_mod_task = Arc::clone(&youtube_recent_messages);
+    let ban_ids_mod_task = Arc::clone(&youtube_ban_ids);
     tokio::spawn(async move {
         // Read-loop + engine-session supervisor. When the socket drops the
         // module RECONNECTS instead of going zombie on a dead socket (the old
@@ -3364,7 +4984,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let mut buf = Vec::new();
                             if reply.encode(&mut buf).is_ok() {
                                 let mut w = write_task.lock().await;
-                                let _ = w.send(WsMessage::Binary(buf.into())).await;
+                                let _ = w.send(WsMessage::Binary(buf)).await;
                             }
                         }
                         // SendToPlatforms handling: post to the active live chat. Offloaded to
@@ -3379,7 +4999,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             else if let Some(ModulePayload::SendToPlatforms(send)) =
                                 container.payload
                             {
-                            if send_tx_task.try_send(send.msg.clone()).is_err() {
+                            if send_tx_task
+                                .try_send(YoutubeSendMsg::Send(send.msg.clone()))
+                                .is_err()
+                            {
                                     warn!(
                                         "SendToPlatforms queue full; dropping message: {}",
                                         send.msg
@@ -3421,7 +5044,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let Some(cmd) = chat.command.clone() else {
                                     continue;
                                 };
-                            if cmd.command_name != "ban" && cmd.command_name != "timeout" {
+                            if !matches!(
+                                cmd.command_name.as_str(),
+                                "ban" | "timeout" | "kick" | "unban" | "untimeout"
+                            ) {
                                 continue;
                             }
                             let author = chat
@@ -3429,12 +5055,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .as_ref()
                                 .map(|u| u.username.clone())
                                 .unwrap_or_default();
-                            if let Some((qid, payload)) = build_mod_query(
+                            if chat.platform == "youtube" {
+                            if let Some((qid, mut payload)) = build_mod_query(
                                 &cmd.command_name,
-                                &chat.raw_message,
+                                &cmd.raw_args,
                                 &author,
+                                &chat.channel_id,
                                 tuning_task.default_timeout_secs,
                             ) {
+                                if !chat.user_uuid7.trim().is_empty() {
+                                    payload["actor"]["uuid7"] =
+                                        serde_json::json!(chat.user_uuid7);
+                                }
                                 let query = ContainerForEngine {
                                     version: 3,
                                     auth_token: auth.clone(),
@@ -3451,8 +5083,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let mut qbuf = Vec::new();
                                 if query.encode(&mut qbuf).is_ok() {
                                     let mut w = write_task.lock().await;
-                                    let _ = w.send(WsMessage::Binary(qbuf.into())).await;
+                                    let _ = w.send(WsMessage::Binary(qbuf)).await;
                                 }
+                            }
                             }
                             // Stage result: echo the MessagePreProcess back with the
                             // SAME message_uuid7 so the pipeline advances — the
@@ -3492,8 +5125,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     ) {
                                     let _ = schedule_tx.try_send(v);
                                 }
+                            } else if res.query_id == "stream_live" {
+                                // Forward liveness state to the go-live watcher task.
+                                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(
+                                    &res.result_blob,
+                                ) {
+                                    let _ = live_tx.try_send(v);
+                                }
+                            } else if res.query_id == "platform_poll_control" {
+                                // Forward poll control to the native-poll task.
+                                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(
+                                    &res.result_blob,
+                                ) {
+                                    let _ = poll_control_tx.try_send(v);
+                                }
+                            } else if res.query_id == "mod_execute" {
+                                match serde_json::from_slice::<serde_json::Value>(
+                                    &res.result_blob,
+                                ) {
+                                    Ok(payload) => {
+                                        let oauth = oauth_mod_task.clone();
+                                        let client = client_mod_task.clone();
+                                        let live_chat = Arc::clone(&live_chat_mod_task);
+                                        let author_ids = Arc::clone(&author_ids_mod_task);
+                                        let recent = Arc::clone(&recent_mod_task);
+                                        let ban_ids = Arc::clone(&ban_ids_mod_task);
+                                        tokio::spawn(async move {
+                                            execute_native_mod_action(
+                                                &oauth,
+                                                &client,
+                                                &live_chat,
+                                                &author_ids,
+                                                &recent,
+                                                &ban_ids,
+                                                &payload,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                    Err(e) => warn!(
+                                        "YouTube mod_execute payload parse failed: {}",
+                                        e
+                                    ),
+                                }
                             }
                         } else if let Some(ModulePayload::Shutdown(_)) = container.payload {
+                            info!("Engine requested shutdown — draining outbound queue");
+                            request_outbound_drain(
+                                &send_tx_task,
+                                YoutubeSendMsg::Drain,
+                                Duration::from_secs(5),
+                            )
+                            .await;
                             info!("Engine requested shutdown — exiting");
                             std::process::exit(0);
                         }
@@ -3612,7 +5295,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 {
                     let mut w = write.lock().await;
-                    if w.send(WsMessage::Binary(qbuf.into())).await.is_err() {
+                    if w.send(WsMessage::Binary(qbuf)).await.is_err() {
                         continue;
                     }
                 }
@@ -3663,8 +5346,98 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut rbuf = Vec::new();
                 if report.encode(&mut rbuf).is_ok() {
                     let mut w = write.lock().await;
-                    let _ = w.send(WsMessage::Binary(rbuf.into())).await;
+                    let _ = w.send(WsMessage::Binary(rbuf)).await;
                 }
+            }
+        });
+    }
+
+    // ── Native poll-control task ─────────────────────────────────────────
+    // Polls `platform_poll_control` every `poll_control_poll_secs`, creates /
+    // closes YouTube live-chat polls via the Data API and reports status via
+    // `platform_poll_report`. Poll tallies are read from the existing
+    // `liveChatMessages.list` loop via the shared `active_poll` state.
+    {
+        let oauth = oauth.clone();
+        let client = client.clone();
+        let live_chat = Arc::clone(&live_chat);
+        let active_poll = Arc::clone(&active_poll);
+        let write = write_ws_cockatiel.clone();
+        let identity = identity.clone();
+        let control_interval = tuning.poll_control_poll_secs;
+        let status_interval = tuning.poll_status_interval_secs;
+        tokio::spawn(youtube_poll_task(
+            oauth,
+            client,
+            live_chat,
+            active_poll,
+            control_interval,
+            status_interval,
+            write,
+            identity,
+            poll_control_rx,
+        ));
+    }
+
+    // ── Stream-liveness poll task (go-live reprompt) ─────────────────────
+    // Every `stream_live_poll_secs`, ask the engine for `stream_live` and watch
+    // the manual liveness override. A false->true rising edge of
+    // `manual_override` means the operator pressed "go live": bump a watch
+    // generation so discovery re-prompts for a stream and chat monitoring
+    // aborts back to selection. Only the explicit manual override triggers it
+    // (not adapter-reported `live`), so startup/stream-start never causes a
+    // reprompt storm.
+    {
+        let write = write_ws_cockatiel.clone();
+        let identity = identity.clone();
+        let poll_secs = tuning.stream_live_poll_secs.max(1) as u64;
+        let go_live_tx = go_live_tx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(poll_secs));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut previous_override = false;
+            loop {
+                tick.tick().await;
+                let (auth, instance, module) = {
+                    let id = identity.lock().await;
+                    (id.auth.clone(), id.instance.clone(), id.module.clone())
+                };
+                let query = ContainerForEngine {
+                    version: 3,
+                    auth_token: auth,
+                    module_name: module,
+                    module_instance_uuid7: instance,
+                    payload: Some(EnginePayload::DatabaseQuery(DatabaseQuery {
+                        query_id: "stream_live".to_string(),
+                        sql: "{}".to_string(),
+                        params: vec![],
+                    })),
+                };
+                let mut qbuf = Vec::new();
+                if query.encode(&mut qbuf).is_err() {
+                    continue;
+                }
+                {
+                    let mut w = write.lock().await;
+                    if w.send(WsMessage::Binary(qbuf)).await.is_err() {
+                        continue;
+                    }
+                }
+                let state = match tokio::time::timeout(Duration::from_secs(10), live_rx.recv()).await
+                {
+                    Ok(Some(v)) => v,
+                    _ => continue,
+                };
+                let current_override = manual_override_active(&state);
+                if go_live_rising_edge(previous_override, current_override) {
+                    go_live_tx.send_modify(|generation| {
+                        *generation = generation.wrapping_add(1);
+                    });
+                    info!(
+                        "[stream-live] manual go-live override rose to true — reprompting YouTube adapter for a stream."
+                    );
+                }
+                previous_override = current_override;
             }
         });
     }
@@ -4017,7 +5790,7 @@ if !setup_log.trim().is_empty() {
     let mut lbuf = Vec::new();
     if log.encode(&mut lbuf).is_ok() {
         let mut w = write_ws_cockatiel.lock().await;
-        let _ = w.send(WsMessage::Binary(lbuf.into())).await;
+        let _ = w.send(WsMessage::Binary(lbuf)).await;
     }
 }
 
@@ -4048,14 +5821,56 @@ Err(e) => {
 
 // Seamless loop: when a stream ends or disconnects, it automatically loops back to discover new streams
 let mut no_stream_quiet = false;
+let mut force_prompt = false;
+let mut permission_backoff_secs: u32 = 0;
+let mut permission_notice_sent = false;
 loop {
+    if take_go_live_change(&mut go_live_rx) {
+        force_prompt = true;
+        no_stream_quiet = false;
+        info!("Go live requested — forcing a fresh stream selection prompt.");
+    }
     let streams = if !channel_id.is_empty() {
         info!(
             "Scanning for active and scheduled streams for channel ID: {}",
             channel_id
         );
         match fetch_streams(&client, &channel_id, &key_manager, &unlisted_ids).await {
-            Ok(s) => s,
+            Ok((s, permission_denied)) => {
+                if permission_denied {
+                    if !permission_notice_sent {
+                        let notice = "YouTube Data API denied this key's project permission \
+                            (forbidden / permission_denied). Enable 'YouTube Data API v3' in \
+                            the key's Google Cloud project and check the key's API / \
+                            referrer / IP restrictions. Retrying with exponential backoff.";
+                        error!("[youtube-adapter] {}", notice);
+                        send_stream_start_log(
+                            &write_ws_cockatiel,
+                            &identity,
+                            &format!("[youtube-adapter] {}", notice),
+                        )
+                        .await;
+                        permission_notice_sent = true;
+                    }
+                    permission_backoff_secs =
+                        next_permission_backoff_secs(permission_backoff_secs);
+                    warn!(
+                        "YouTube API permission denied; backing off for {} seconds before the next scan.",
+                        permission_backoff_secs
+                    );
+                    tokio::time::sleep(tokio::time::Duration::from_secs(
+                        permission_backoff_secs as u64,
+                    ))
+                    .await;
+                    continue;
+                }
+                if permission_backoff_secs > 0 {
+                    info!("YouTube API access restored; resuming the normal scan interval.");
+                    permission_backoff_secs = 0;
+                    permission_notice_sent = false;
+                }
+                s
+            }
             Err(e) => {
                     error!(
                         "Failed to fetch streams: {}. Retrying in {} seconds...",
@@ -4078,7 +5893,12 @@ loop {
         s
     };
 
-    let chosen_stream = match select_stream(
+    if take_go_live_change(&mut go_live_rx) {
+        force_prompt = true;
+        no_stream_quiet = false;
+        info!("Go live requested — forcing a fresh stream selection prompt.");
+    }
+    let chosen = select_stream(
         &streams,
         &client,
         &key_manager,
@@ -4091,9 +5911,11 @@ loop {
         &instance_uuid,
         tuning.prompt_timeout_secs,
             &mut no_stream_quiet,
+        force_prompt,
     )
-    .await
-    {
+    .await;
+    force_prompt = false;
+    let chosen_stream = match chosen {
         Some(s) => s,
         None => {
             // Passive mode slows the off-air re-scan, so an idle channel stops
@@ -4105,7 +5927,16 @@ loop {
             } else {
                 info!("No streams currently found. Re-scanning in {interval} seconds...");
             }
-            tokio::time::sleep(tokio::time::Duration::from_secs(interval as u64)).await;
+            if sleep_or_go_live(
+                &mut go_live_rx,
+                tokio::time::Duration::from_secs(interval as u64),
+            )
+            .await
+            {
+                force_prompt = true;
+                no_stream_quiet = false;
+                info!("Go live requested — forcing a fresh stream selection prompt.");
+            }
             continue;
         }
     };
@@ -4127,11 +5958,15 @@ loop {
         &chosen_stream.video_id,
         &key_manager,
         &live_chat,
+        &active_poll,
+        &youtube_author_ids,
+        &youtube_recent_messages,
         &tuning,
         &mut prompt_rx,
         &auth_token,
         &module_name,
         &instance_uuid,
+        go_live_rx.clone(),
     )
     .await;
 
@@ -4143,6 +5978,50 @@ loop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_permission_error_classification() {
+        // The observed Search API rejection: reason `forbidden`.
+        assert!(ApiKeyManager::is_permission_error(&json!({
+            "error": {
+                "errors": [{ "reason": "forbidden", "domain": "global" }],
+                "message": "Permission denied on the service.",
+                "status": "PERMISSION_DENIED"
+            }
+        })));
+        // A bare PERMISSION_DENIED status, no errors array.
+        assert!(ApiKeyManager::is_permission_error(&json!({
+            "error": { "status": "PERMISSION_DENIED", "message": "denied" }
+        })));
+        // API-not-enabled wording is actionable as a permission problem.
+        assert!(ApiKeyManager::is_permission_error(&json!({
+            "error": { "message": "YouTube Data API v3 has not been used in project 1 or it is disabled." }
+        })));
+        // Quota / invalid-key errors are NOT permission errors (they rotate).
+        assert!(!ApiKeyManager::is_permission_error(&json!({
+            "error": {
+                "errors": [{ "reason": "quotaExceeded", "domain": "youtube.quota" }],
+                "status": "RESOURCE_EXHAUSTED"
+            }
+        })));
+        assert!(!ApiKeyManager::is_permission_error(&json!({
+            "error": { "errors": [{ "reason": "keyInvalid" }], "status": "INVALID_ARGUMENT" }
+        })));
+        // A normal search response is not an error at all.
+        assert!(!ApiKeyManager::is_permission_error(&json!({ "items": [] })));
+    }
+
+    #[test]
+    fn test_permission_backoff_doubles_and_caps() {
+        assert_eq!(next_permission_backoff_secs(0), 60);
+        assert_eq!(next_permission_backoff_secs(60), 120);
+        assert_eq!(next_permission_backoff_secs(120), 240);
+        assert_eq!(next_permission_backoff_secs(240), 480);
+        assert_eq!(next_permission_backoff_secs(480), 600);
+        assert_eq!(next_permission_backoff_secs(600), 600);
+        // No overflow on a pathological input.
+        assert_eq!(next_permission_backoff_secs(u32::MAX), 600);
+    }
 
     #[test]
     fn test_parse_tie_choice() {
@@ -4182,6 +6061,14 @@ mod tests {
         assert!(claim_stream_start(&fired));
         assert!(!claim_stream_start(&fired));
         assert!(!claim_stream_start(&fired));
+    }
+
+    #[test]
+    fn test_stream_end_message_format() {
+        assert_eq!(
+            stream_end_message("abc123", "2026-09-24T20:00:00Z"),
+            "[stream-end] youtube: video 'abc123' went offline at 2026-09-24T20:00:00Z"
+        );
     }
 
     #[test]
@@ -4303,23 +6190,98 @@ mod tests {
 
     #[test]
     fn test_routed_command_maps_to_mod_query() {
-        let (qid, p) = build_mod_query("ban", "!ban @user being awful", "mod", 300).unwrap();
+        let (qid, p) = build_mod_query("ban", "@user being awful", "mod", "chat-1", 300).unwrap();
         assert_eq!(qid, "mod_ban");
         assert_eq!(p["handle"], "user");
         assert_eq!(p["reason"], "being awful");
         assert_eq!(p["actor"]["handle"], "mod");
 
-        let (qid, p) = build_mod_query("timeout", "!timeout @user 300 spam", "mod", 300).unwrap();
+        let (qid, p) = build_mod_query("timeout", "@user 300 spam", "mod", "chat-1", 300).unwrap();
         assert_eq!(qid, "mod_timeout");
         assert_eq!(p["duration_secs"], 300);
         assert_eq!(p["reason"], "spam");
 
         // No explicit duration → the configured default (300s) is used.
-        let (qid, p) = build_mod_query("timeout", "!timeout @user spam", "mod", 300).unwrap();
+        let (qid, p) = build_mod_query("timeout", "@user spam", "mod", "chat-1", 300).unwrap();
         assert_eq!(qid, "mod_timeout");
         assert_eq!(p["duration_secs"], 300);
 
-        assert!(build_mod_query("!help", "!help", "mod", 300).is_none());
+        assert!(build_mod_query("!help", "", "mod", "chat-1", 300).is_none());
+
+        let (qid, p) = build_mod_query("kick", "@user goodbye", "mod", "chat-1", 300).unwrap();
+        assert_eq!(qid, "mod_kick");
+        assert_eq!(p["handle"], "user");
+        assert_eq!(p["reason"], "goodbye");
+    }
+
+    #[test]
+    fn test_unban_and_untimeout_queries() {
+        let (qid, p) = build_mod_query("unban", "@user appeal", "mod", "chat-1", 300).unwrap();
+        assert_eq!(qid, "mod_unban");
+        assert_eq!(p["platform"], "youtube");
+        assert_eq!(p["handle"], "user");
+        assert_eq!(p["reason"], "appeal");
+        assert_eq!(p["actor"]["handle"], "mod");
+
+        let (qid, p) = build_mod_query("untimeout", "@user", "mod", "chat-1", 300).unwrap();
+        assert_eq!(qid, "mod_untimeout");
+        assert_eq!(p["handle"], "user");
+        assert_eq!(p["reason"], "");
+    }
+
+    #[test]
+    fn test_youtube_ban_body_permanent_and_timeout_clamp() {
+        let permanent = build_youtube_ban_body("chat", "UC123", None);
+        assert_eq!(permanent["snippet"]["liveChatId"], "chat");
+        assert_eq!(permanent["snippet"]["type"], "permanent");
+        assert_eq!(permanent["snippet"]["bannedUserDetails"]["channelId"], "UC123");
+        assert!(permanent["snippet"].get("banDurationSeconds").is_none());
+
+        let timed = build_youtube_ban_body("chat", "UC123", Some(90));
+        assert_eq!(timed["snippet"]["type"], "temporary");
+        assert_eq!(timed["snippet"]["banDurationSeconds"], 90);
+
+        let clamped_low = build_youtube_ban_body("chat", "UC123", Some(0));
+        assert_eq!(clamped_low["snippet"]["banDurationSeconds"], 1);
+        let clamped_high = build_youtube_ban_body("chat", "UC123", Some(999_999));
+        assert_eq!(clamped_high["snippet"]["banDurationSeconds"], 86400);
+        assert_eq!(clamp_youtube_ban_duration(-10), 1);
+        assert_eq!(clamp_youtube_ban_duration(42), 42);
+    }
+
+    #[test]
+    fn test_youtube_delete_urls() {
+        assert_eq!(
+            youtube_ban_delete_url("ban-1"),
+            "https://www.googleapis.com/youtube/v3/liveChat/bans?id=ban-1"
+        );
+        assert_eq!(
+            youtube_message_delete_url("msg-1"),
+            "https://www.googleapis.com/youtube/v3/liveChat/messages?id=msg-1"
+        );
+    }
+
+    #[test]
+    fn test_youtube_author_and_recent_message_maps() {
+        let mut authors = HashMap::new();
+        remember_youtube_author(&mut authors, "Alice", "UC_ALICE");
+        assert_eq!(resolve_youtube_channel_id(&authors, "Alice").as_deref(), Some("UC_ALICE"));
+        assert_eq!(resolve_youtube_channel_id(&authors, "alice").as_deref(), Some("UC_ALICE"));
+        assert_eq!(resolve_youtube_channel_id(&authors, "@ALICE").as_deref(), Some("UC_ALICE"));
+        assert_eq!(resolve_youtube_channel_id(&authors, "bob"), None);
+        remember_youtube_author(&mut authors, "", "UC_X");
+        remember_youtube_author(&mut authors, "Bob", "");
+
+        let mut recent: HashMap<String, VecDeque<String>> = HashMap::new();
+        for i in 0..60 {
+            remember_youtube_message(&mut recent, "UC_ALICE", &format!("m{i}"));
+        }
+        let q = recent.get("UC_ALICE").unwrap();
+        assert_eq!(q.len(), YOUTUBE_RECENT_MESSAGES_CAP);
+        assert_eq!(q.front().unwrap(), "m10");
+        assert_eq!(q.back().unwrap(), "m59");
+        remember_youtube_message(&mut recent, "UC_ALICE", "m59");
+        assert_eq!(recent.get("UC_ALICE").unwrap().len(), YOUTUBE_RECENT_MESSAGES_CAP);
     }
 
     #[test]
@@ -4369,6 +6331,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn test_api_key_manager_rotation() {
         let keys = vec![
             "KEY_A".to_string(),
@@ -4621,7 +6584,10 @@ mod tests {
         assert_eq!(ms["http_timeout_secs"], 15);
         assert_eq!(ms["dedup_cap"], 10_000);
         assert_eq!(ms["prompt_timeout_secs"], 300);
-        assert_eq!(ms.len(), 21, "all tuning defaults present");
+        assert_eq!(ms["stream_live_poll_secs"], 5);
+        assert_eq!(ms["poll_control_poll_secs"], 2);
+        assert_eq!(ms["poll_status_interval_secs"], 5);
+        assert_eq!(ms.len(), 24, "all tuning defaults present");
 
         // Existing keys are preserved, missing ones are added, top-level fields survive.
         std::fs::write(
@@ -4636,7 +6602,9 @@ mod tests {
         let ms = root["module_specific"].as_object().unwrap();
         assert_eq!(ms["default_timeout_secs"], 900, "existing value preserved");
         assert_eq!(ms["http_timeout_secs"], 15, "missing key backfilled");
-        assert_eq!(ms.len(), 21);
+        assert_eq!(ms["poll_control_poll_secs"], 2);
+        assert_eq!(ms["poll_status_interval_secs"], 5);
+        assert_eq!(ms.len(), 24);
 
         // The OLD poll-retry default (500) migrates to the new 2000 base...
         std::fs::write(&path, r#"{"module_specific":{"poll_retry_delay_ms":500}}"#).unwrap();
@@ -4858,4 +6826,365 @@ mod tests {
         // A snippet with no `type` at all is never a donation.
         assert!(donation_from_rest_snippet(&json!({"displayMessage": "hi"})).is_none());
     }
+
+    #[test]
+    fn test_manual_override_rising_edge_helpers() {
+        assert!(manual_override_active(&json!({
+            "live": true,
+            "manual_override": true,
+            "platforms": []
+        })));
+        assert!(!manual_override_active(&json!({
+            "live": true,
+            "manual_override": false
+        })));
+        assert!(!manual_override_active(&json!({
+            "live": true,
+            "manual_override": null
+        })));
+        // Plain adapter-reported `live` without an override must not trigger.
+        assert!(!manual_override_active(&json!({"live": true})));
+
+        assert!(go_live_rising_edge(false, true));
+        assert!(!go_live_rising_edge(true, true));
+        assert!(!go_live_rising_edge(true, false));
+        assert!(!go_live_rising_edge(false, false));
+    }
+
+    #[test]
+    fn test_select_stream_action_force_prompt() {
+        use SelectAction::*;
+        assert_eq!(select_stream_action(0, false, false), PromptNoStream);
+        assert_eq!(select_stream_action(0, false, true), QuietSkip);
+        assert_eq!(select_stream_action(0, true, true), PromptNoStream);
+        assert_eq!(select_stream_action(1, false, false), AutoSelectSingle);
+        assert_eq!(select_stream_action(1, true, false), PromptList);
+        assert_eq!(select_stream_action(1, true, true), PromptList);
+        assert_eq!(select_stream_action(2, false, false), PromptList);
+        assert_eq!(select_stream_action(2, true, true), PromptList);
+    }
+
+    #[test]
+    fn test_stream_live_poll_secs_config_default() {
+        assert_eq!(YoutubeAdapterConfig::default().stream_live_poll_secs, 5);
+        let missing: YoutubeAdapterConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(missing.stream_live_poll_secs, 5);
+        let explicit: YoutubeAdapterConfig =
+            serde_json::from_value(json!({"stream_live_poll_secs": 9})).unwrap();
+        assert_eq!(explicit.stream_live_poll_secs, 9);
+    }
+
+    #[test]
+    fn test_poll_config_defaults() {
+        let default = YoutubeAdapterConfig::default();
+        assert_eq!(default.poll_control_poll_secs, 2);
+        assert_eq!(default.poll_status_interval_secs, 5);
+        let missing: YoutubeAdapterConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(missing.poll_control_poll_secs, 2);
+        assert_eq!(missing.poll_status_interval_secs, 5);
+        let tuning = Tuning::from(&default);
+        assert_eq!(tuning.poll_control_poll_secs, 2);
+        assert_eq!(tuning.poll_status_interval_secs, 5);
+    }
+
+    #[test]
+    fn test_poll_text_truncation_and_limits() {
+        let exact = "a".repeat(100);
+        assert_eq!(
+            truncate_youtube_poll_text(&exact, YOUTUBE_POLL_TITLE_MAX_CHARS),
+            exact
+        );
+        let long_title = "t".repeat(120);
+        let truncated = truncate_youtube_poll_text(&long_title, YOUTUBE_POLL_TITLE_MAX_CHARS);
+        assert_eq!(truncated.chars().count(), 100);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().take(97).collect::<String>(), "t".repeat(97));
+
+        let long_option = "o".repeat(40);
+        let prepared = prepare_youtube_poll(
+            &long_title,
+            &[long_option.clone(), " short ".to_string()],
+        )
+        .unwrap();
+        assert_eq!(prepared.title.chars().count(), 100);
+        assert_eq!(prepared.options[0].chars().count(), 35);
+        assert!(prepared.options[0].ends_with("..."));
+        assert_eq!(prepared.options[1], "short");
+
+        let five: Vec<String> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let prepared = prepare_youtube_poll("Q", &five).unwrap();
+        assert_eq!(prepared.options, vec!["a", "b", "c", "d"]);
+
+        assert!(prepare_youtube_poll("Q", &[]).is_err());
+        assert!(prepare_youtube_poll("Q", &["only one".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_poll_create_request_json() {
+        let body = build_youtube_poll_create_body(
+            "chat-123",
+            "Best mineral?",
+            &["Coal".to_string(), "Opal".to_string()],
+        );
+        assert_eq!(
+            body,
+            json!({
+                "snippet": {
+                    "liveChatId": "chat-123",
+                    "type": "pollEvent",
+                    "pollDetails": {
+                        "metadata": {
+                            "questionText": "Best mineral?",
+                            "options": [
+                                { "optionText": "Coal" },
+                                { "optionText": "Opal" }
+                            ]
+                        }
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn test_poll_transition_url() {
+        assert_eq!(
+            build_youtube_poll_transition_url("msg-abc_1"),
+            "https://www.googleapis.com/youtube/v3/liveChat/messages/transition?id=msg-abc_1&status=closed&part=snippet"
+        );
+    }
+
+    #[test]
+    fn test_parse_poll_event_tallies_and_status() {
+        let active = json!({
+            "id": "poll-1",
+            "snippet": {
+                "type": "pollEvent",
+                "pollDetails": {
+                    "status": "active",
+                    "metadata": {
+                        "questionText": "Pick one",
+                        "options": [
+                            { "optionText": "A", "tally": "3" },
+                            { "optionText": "B", "tally": "12" },
+                            { "optionText": "C" }
+                        ]
+                    }
+                }
+            }
+        });
+        let parsed = parse_youtube_poll_item(&active).unwrap();
+        assert_eq!(parsed.message_id, "poll-1");
+        assert_eq!(parsed.title, "Pick one");
+        assert_eq!(parsed.options, vec!["A", "B", "C"]);
+        assert_eq!(parsed.counts, vec![3, 12, 0]);
+        assert_eq!(parsed.status, "active");
+
+        // pollDetails on a non-pollEvent item is still parsed; closed status.
+        let closed = json!({
+            "id": "poll-1",
+            "snippet": {
+                "type": "someOtherEvent",
+                "pollDetails": {
+                    "status": "closed",
+                    "metadata": {
+                        "questionText": "Pick one",
+                        "options": [
+                            { "optionText": "A", "tally": "5" },
+                            { "optionText": "B", "tally": "7" }
+                        ]
+                    }
+                }
+            }
+        });
+        let parsed = parse_youtube_poll_item(&closed).unwrap();
+        assert_eq!(parsed.status, "closed");
+        assert_eq!(parsed.counts, vec![5, 7]);
+
+        assert!(parse_youtube_poll_item(&json!({
+            "id": "m",
+            "snippet": { "type": "textMessageEvent", "displayMessage": "hi" }
+        }))
+        .is_none());
+    }
+
+    #[test]
+    fn test_parse_poll_transition_response() {
+        let body = json!({
+            "id": "poll-1",
+            "snippet": {
+                "pollDetails": {
+                    "status": "closed",
+                    "metadata": {
+                        "questionText": "Q",
+                        "options": [
+                            { "optionText": "A", "tally": "8" },
+                            { "optionText": "B", "tally": "9" }
+                        ]
+                    }
+                }
+            }
+        });
+        let parsed = parse_youtube_poll_response(&body, "fallback").unwrap();
+        assert_eq!(parsed.message_id, "poll-1");
+        assert_eq!(parsed.status, "closed");
+        assert_eq!(parsed.counts, vec![8, 9]);
+        assert!(parse_youtube_poll_response(&json!({"id": "x"}), "x").is_none());
+    }
+
+    #[test]
+    fn test_poll_platform_filter() {
+        let none = PollCommand::from_json(&json!({"action": "create"}));
+        assert!(none.targets_youtube());
+        let empty = PollCommand::from_json(&json!({"platforms": []}));
+        assert!(empty.targets_youtube());
+        let twitch = PollCommand::from_json(&json!({"platforms": ["twitch"]}));
+        assert!(!twitch.targets_youtube());
+        let yt = PollCommand::from_json(&json!({"platforms": ["YouTube"]}));
+        assert!(yt.targets_youtube());
+        let both = PollCommand::from_json(&json!({"platforms": ["twitch", "youtube"]}));
+        assert!(both.targets_youtube());
+    }
+
+    #[test]
+    fn test_poll_event_matches_active_id_or_fallback() {
+        let active = ActivePoll {
+            local_poll_id: "p1".to_string(),
+            revision: 1,
+            message_id: "msg-1".to_string(),
+            title: "Q".to_string(),
+            options: vec!["A".to_string(), "B".to_string()],
+            counts: vec![0, 0],
+        };
+        let by_id = ParsedYoutubePoll {
+            message_id: "msg-1".to_string(),
+            title: "other".to_string(),
+            options: vec![],
+            counts: vec![],
+            status: "active".to_string(),
+        };
+        assert!(poll_event_matches_active(&by_id, &active));
+        let by_content = ParsedYoutubePoll {
+            message_id: "created-returned-different-id".to_string(),
+            title: "Q".to_string(),
+            options: vec!["A".to_string(), "B".to_string()],
+            counts: vec![1, 2],
+            status: "active".to_string(),
+        };
+        assert!(poll_event_matches_active(&by_content, &active));
+        let unrelated = ParsedYoutubePoll {
+            message_id: "msg-2".to_string(),
+            title: "other".to_string(),
+            options: vec!["X".to_string(), "Y".to_string()],
+            counts: vec![1, 1],
+            status: "active".to_string(),
+        };
+        assert!(!poll_event_matches_active(&unrelated, &active));
+    }
+
+    #[test]
+    fn test_poll_command_actions_parsed() {
+        let create = PollCommand::from_json(&json!({
+            "revision": 4,
+            "poll_id": "p1",
+            "action": "create",
+            "title": "Q",
+            "options": ["A", "B"],
+            "duration_secs": 60,
+            "multiple": true,
+            "platforms": ["youtube"]
+        }));
+        assert_eq!(create.revision, 4);
+        assert_eq!(create.poll_id, "p1");
+        assert_eq!(create.action, "create");
+        assert_eq!(create.title, "Q");
+        assert_eq!(create.options, vec!["A", "B"]);
+        assert!(create.multiple);
+
+        for action in ["end", "delete"] {
+            let cmd = PollCommand::from_json(&json!({
+                "revision": 5,
+                "poll_id": "p1",
+                "action": action
+            }));
+            assert_eq!(cmd.revision, 5);
+            assert_eq!(cmd.poll_id, "p1");
+            assert_eq!(cmd.action, action);
+            assert!(cmd.targets_youtube());
+            assert!(!cmd.multiple);
+        }
+    }
+
+    #[test]
+    fn test_poll_report_json_shape() {
+        let report = PollReportData {
+            local_poll_id: "p1".to_string(),
+            revision: 3,
+            ok: true,
+            error: String::new(),
+            status: "active".to_string(),
+            platform_poll_id: "yt-msg".to_string(),
+            title: "Q".to_string(),
+            options: vec!["A".to_string(), "B".to_string()],
+            counts: vec![1, 2],
+        };
+        let v = report.to_json();
+        assert_eq!(v["platform"], "youtube");
+        assert_eq!(v["poll_id"], "p1");
+        assert_eq!(v["revision"], 3);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["error"], "");
+        assert_eq!(v["status"], "active");
+        assert_eq!(v["platform_poll_id"], "yt-msg");
+        assert_eq!(v["options"], json!(["A", "B"]));
+        assert_eq!(v["counts"], json!([1, 2]));
+        assert_eq!(v["multiple"], false);
+        assert!(v["updated_at_ms"].as_i64().unwrap() > 0);
+    }
+    #[tokio::test]
+    async fn outbound_drain_waits_for_queued_items_before_ack() {
+        enum Msg {
+            Item(u32),
+            Drain(tokio::sync::oneshot::Sender<()>),
+        }
+        let (tx, mut rx) = mpsc::channel::<Msg>(4);
+        tx.send(Msg::Item(1)).await.unwrap();
+        tx.send(Msg::Item(2)).await.unwrap();
+        let processed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let processed_worker = processed.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    Msg::Item(i) => processed_worker.lock().unwrap().push(i),
+                    Msg::Drain(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
+        request_outbound_drain(&tx, Msg::Drain, Duration::from_secs(1)).await;
+        assert_eq!(*processed.lock().unwrap(), vec![1, 2]);
+    }
+    #[test]
+    fn records_youtube_unban_request_as_text_line() {
+        let path = std::env::temp_dir().join(format!(
+            "cockatiel-youtube-unban-test-{}.txt",
+            std::process::id()
+        ));
+        let path_str = path.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&path);
+        record_youtube_unban_request_at(&path_str, "alice", "UC123", "appeal")
+            .expect("record unban request");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("platform=youtube"));
+        assert!(content.contains("unban requested"));
+        assert!(content.contains("handle=alice"));
+        assert!(content.contains("channel_id=UC123"));
+        assert!(content.contains("reason=appeal"));
+        let _ = std::fs::remove_file(&path);
+    }
+
 }
